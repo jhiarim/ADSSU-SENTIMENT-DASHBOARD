@@ -6,13 +6,23 @@ import plotly.express as px
 import streamlit as st
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 from sklearn.naive_bayes import MultinomialNB
 from sklearn.pipeline import make_pipeline
 
 st.set_page_config(page_title="ADSSU Sentiment Analysis", page_icon="📊", layout="wide")
-st.title("ADSSU Student Satisfaction Dashboard")
-st.caption("Data Mining-Based Sentiment Analysis of Student Satisfaction")
+st.markdown("""<style>
+.main-header {font-size:2.3rem; font-weight:bold; color:#1f8a5b; text-align:center;
+ border-bottom:3px solid #1f8a5b; padding:.5rem 0}
+.sub-header {text-align:center; opacity:.75; margin:.5rem 0 1.5rem}
+.card {background:linear-gradient(135deg,#1f8a5b,#1f4e79); color:white; padding:1.2rem;
+ border-radius:12px; text-align:center}
+.card h2 {color:white; margin:0}
+</style>
+<div class="main-header">🎓 ADSSU Student Satisfaction Dashboard</div>
+<div class="sub-header">Data Mining-Based Sentiment Analysis of Student Satisfaction on the Quality of
+Services and Facilities<br><i>TF-IDF • Naïve Bayes • Accuracy Score • SAW Ranking</i></div>""",
+            unsafe_allow_html=True)
 
 SERVICES = ["Enrollment and Registrar", "Library Services", "IT Services",
             "Guidance and Counseling", "Student Affairs", "Clinic", "Scholarship",
@@ -105,8 +115,11 @@ likert_cols = st.sidebar.multiselect("Likert-scale columns", cols, likert_guess)
 text_cols = st.sidebar.multiselect("Open-ended columns", cols, text_guess)
 
 tables = {}
-tab1, tab2, tab3, tab4 = st.tabs(["Profile", "Satisfaction", "Sentiment & Keywords",
-                                  "Summary & Download"])
+tab1, tab2, t_saw, tab3, t_cv, t_key, tab4 = st.tabs([
+    "📊 Overview", "📈 Descriptive Analysis", "🏆 SAW Ranking", "🤖 Naïve Bayes & Accuracy",
+    "📋 Cross-Validation", "🔑 Keywords", "💡 Recommendations"])
+cards = tab1.container()
+accuracy = None
 
 # ---------- Respondent profile ----------
 with tab1:
@@ -164,21 +177,33 @@ with tab2:
                          "Interpretation": interpret(v.mean())})
         ranking = pd.DataFrame(rows)
 
-        st.subheader("SAW (Simple Additive Weighting) Ranking")
-        st.caption("Set the weights your adviser approves. They are normalized to total 1.")
-        w1 = st.slider("Weight: weighted mean", 0.0, 1.0, 0.6)
-        w2 = st.slider("Weight: % satisfied", 0.0, 1.0, 0.2)
-        w3 = st.slider("Weight: % dissatisfied (cost)", 0.0, 1.0, 0.2)
-        mean_n = ranking["Weighted Mean"] / ranking["Weighted Mean"].max()
-        sat_n = ranking["% Satisfied"] / (ranking["% Satisfied"].max() or 1)
-        # Cost criterion on a 0-100 scale; (100 - x) avoids dividing by zero
-        low = 100 - ranking["% Dissatisfied"]
-        dis_n = low / (low.max() or 1)
-        ranking["SAW Score"] = (w1 * mean_n + w2 * sat_n + w3 * dis_n) / ((w1 + w2 + w3) or 1)
-        ranking = ranking.sort_values("SAW Score", ascending=False).round(4)
-        ranking.insert(0, "Rank", range(1, len(ranking) + 1))
-        tables["Category Ranking"] = ranking
-        st.dataframe(ranking, hide_index=True)
+        with t_saw:
+            st.subheader("SAW (Simple Additive Weighting) Ranking")
+            st.latex(r"V_i=\sum_j w_j r_{ij},\quad r_{ij}=x_{ij}/\max_i x_{ij}")
+            st.caption("Set the weights your adviser approves. They are normalized to total 1.")
+            w = [st.slider("Weight: weighted mean", 0.0, 1.0, 0.6),
+                 st.slider("Weight: % satisfied", 0.0, 1.0, 0.2),
+                 st.slider("Weight: % not dissatisfied", 0.0, 1.0, 0.2)]
+            total = sum(w) or 1
+            ranked = []
+            for kind, group in ranking.groupby("Type", sort=False):
+                matrix_x = pd.DataFrame({
+                    "Mean": group["Weighted Mean"],
+                    "Satisfied": group["% Satisfied"],
+                    "Not dissatisfied": 100 - group["% Dissatisfied"]})
+                norm = matrix_x / matrix_x.max().replace(0, 1)
+                group = group.assign(**{"SAW Score": norm.mul(w).sum(axis=1) / total})
+                group = group.sort_values("SAW Score", ascending=False).round(4)
+                group.insert(0, "Rank", range(1, len(group) + 1))
+                ranked.append(group)
+                label = "Services" if kind == "Service" else "Facilities"
+                st.subheader(f"Ranking of {label}")
+                st.dataframe(group, hide_index=True)
+                bar(group, "SAW Score", "Category", f"SAW Score: {label}")
+                with st.expander(f"Normalized matrix: {label}"):
+                    st.dataframe(norm.set_index(group.sort_index()["Category"]).round(4))
+                tables[f"SAW {label}"] = group
+            ranking = pd.concat(ranked)
         for kind in ["Service", "Facility"]:
             bar(ranking[ranking["Type"] == kind].sort_values("Weighted Mean", ascending=False),
                 "Weighted Mean", "Category", f"Weighted Mean: {kind} categories")
@@ -221,7 +246,8 @@ with tab3:
                               "Average TF-IDF": matrix.mean(axis=0).A1})
         words = words.nlargest(20, "Average TF-IDF").round(5)
         tables["TF-IDF Keywords"] = words
-        bar(words, "Average TF-IDF", "Word", "Top 20 keywords (TF-IDF)")
+        with t_key:
+            bar(words, "Average TF-IDF", "Word", "Top 20 keywords (TF-IDF)")
 
         st.download_button("Download responses for manual labeling",
                            responses[["question", "response"]].assign(sentiment="")
@@ -251,7 +277,8 @@ with tab3:
                 model = make_pipeline(TfidfVectorizer(), MultinomialNB())
                 model.fit(X_train, y_train)
                 pred = model.predict(X_test)
-                st.metric("Accuracy Score", f"{accuracy_score(y_test, pred) * 100:.2f}%")
+                accuracy = accuracy_score(y_test, pred)
+                st.metric("Accuracy Score", f"{accuracy * 100:.2f}%")
                 st.caption(f"{len(X_train)} training and {len(X_test)} testing responses")
 
                 report = pd.DataFrame(classification_report(
@@ -263,6 +290,30 @@ with tab3:
                     x=SENTIMENTS, y=SENTIMENTS, text_auto=True,
                     labels={"x": "Predicted", "y": "Actual"}, title="Confusion Matrix"))
 
+                with t_cv:
+                    st.subheader("Stratified K-Fold Cross-Validation")
+                    top_k = int(min(10, counts.min()))
+                    k = st.slider("Number of folds", 3, top_k, 5)
+                    cv = cross_val_score(
+                        make_pipeline(TfidfVectorizer(), MultinomialNB()),
+                        train["cleaned"], train["sentiment"],
+                        cv=StratifiedKFold(k, shuffle=True, random_state=42))
+                    folds = pd.DataFrame({"Fold": range(1, k + 1), "Accuracy (%)": (cv * 100).round(2)})
+                    tables["Cross Validation"] = folds
+                    st.metric("Mean accuracy", f"{cv.mean() * 100:.2f}%",
+                              f"± {cv.std() * 100:.2f}", delta_color="off")
+                    st.plotly_chart(px.bar(folds, x="Fold", y="Accuracy (%)", text="Accuracy (%)"))
+
+                with t_key:
+                    st.subheader("Most indicative words per sentiment (Naïve Bayes)")
+                    names = model[0].get_feature_names_out()
+                    for column, label, probs in zip(st.columns(3), model[-1].classes_,
+                                                    model[-1].feature_log_prob_):
+                        column.write(f"**{label.title()}**")
+                        # compare with the average of all classes to skip common words
+                        lift = probs - model[-1].feature_log_prob_.mean(axis=0)
+                        column.write(", ".join(names[lift.argsort()[::-1][:10]]))
+
                 responses["sentiment"] = model.predict(responses["cleaned"])
                 share = responses["sentiment"].value_counts().rename_axis("Sentiment")
                 share = share.reset_index(name="Frequency")
@@ -272,13 +323,14 @@ with tab3:
                                        title="Predicted Sentiment Distribution"))
                 st.dataframe(share, hide_index=True)
 
-        st.subheader("Explore feedback by keyword")
-        word = st.selectbox("Keyword", words["Word"])
-        match = responses[responses["cleaned"].str.contains(rf"\b{word}\b")]
-        st.write(f"{len(match)} matching responses")
-        if "sentiment" in match:
-            st.write(match["sentiment"].value_counts().to_dict())
-        st.dataframe(match.drop(columns="cleaned"), hide_index=True)
+        with t_key:
+            st.subheader("Explore feedback by keyword")
+            word = st.selectbox("Keyword", words["Word"])
+            match = responses[responses["cleaned"].str.contains(rf"\b{word}\b")]
+            st.write(f"{len(match)} matching responses")
+            if "sentiment" in match:
+                st.write(match["sentiment"].value_counts().to_dict())
+            st.dataframe(match.drop(columns="cleaned"), hide_index=True)
 
 # ---------- Summary, recommendations, export ----------
 with tab4:
@@ -304,3 +356,13 @@ with tab4:
                 table.to_excel(writer, sheet_name=name[:31], index=False)
         st.download_button("Download all results (Excel)", buffer.getvalue(),
                            "ADSSU_Results.xlsx")
+
+# ---------- Overview cards ----------
+with cards:
+    values = [("Respondents", len(df)),
+              ("Open-ended Responses", "—" if responses is None else len(responses)),
+              ("Overall Weighted Mean", "—" if ranking is None else f"{answers.mean():.2f}"),
+              ("Model Accuracy", "—" if accuracy is None else f"{accuracy * 100:.2f}%")]
+    for column, (label, value) in zip(st.columns(4), values):
+        column.markdown(f'<div class="card">{label}<h2>{value}</h2></div>', unsafe_allow_html=True)
+    st.write("")
