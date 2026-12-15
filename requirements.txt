@@ -1,9 +1,10 @@
 
+
 streamlit
 pandas
-numpy
 plotly
-openpyxl
 scikit-learn
-nltk
+wordcloud
+openpyxl
+
     
