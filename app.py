@@ -1,9 +1,12 @@
+
 import io
 import re
 import os
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+
+from wordcloud import WordCloud
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import (
@@ -19,11 +22,6 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.cluster import KMeans
 
-try:
-    from wordcloud import WordCloud
-    WORDCLOUD_AVAILABLE = True
-except ImportError:
-    WORDCLOUD_AVAILABLE = False
 
 st.set_page_config(
     page_title="ADSSU Student Satisfaction Dashboard",
@@ -33,49 +31,94 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-.main-header {font-size:2.25rem;font-weight:800;color:#1f8a5b;text-align:center;padding:.5rem 0}
-.sub-header {text-align:center;opacity:.75;margin-bottom:1.2rem}
-.metric-card {background:linear-gradient(135deg,#1f8a5b,#1f4e79);color:white;padding:1rem;border-radius:12px;text-align:center}
-.metric-card h2 {color:white;margin:0}
+.main-header {
+    font-size:2.25rem;
+    font-weight:800;
+    color:#1f8a5b;
+    text-align:center;
+    padding:.5rem 0
+}
+.sub-header {
+    text-align:center;
+    opacity:.75;
+    margin-bottom:1.2rem
+}
+.metric-card {
+    background:linear-gradient(135deg,#1f8a5b,#1f4e79);
+    color:white;
+    padding:1rem;
+    border-radius:12px;
+    text-align:center
+}
+.metric-card h2 {
+    color:white;
+    margin:0
+}
 </style>
 <div class="main-header">🎓 ADSSU Student Satisfaction Dashboard</div>
-<div class="sub-header">Data Mining-Based Sentiment Analysis of Student Satisfaction on the Quality of Services and Facilities</div>
+<div class="sub-header">
+Data Mining-Based Sentiment Analysis of Student Satisfaction on the Quality of Services and Facilities
+</div>
 """, unsafe_allow_html=True)
+
 
 SERVICES = [
     "Enrollment / Registrar", "Library Services", "IT Services",
     "Guidance Services", "Student Affairs", "Scholarship Services",
     "Campus Safety and Security", "Clinic Services"
 ]
+
 FACILITIES = [
     "Computer Laboratories", "Classrooms", "Library Facilities",
     "Internet / Wi-Fi", "Study Areas", "Comfort Rooms"
 ]
+
 CATEGORIES = SERVICES + FACILITIES
 SENTIMENTS = ["positive", "neutral", "negative"]
 
 LIKERT = {
-    "very satisfied": 5, "satisfied": 4, "neutral": 3,
-    "dissatisfied": 2, "very dissatisfied": 1,
-    "strongly agree": 5, "agree": 4, "moderately agree": 3,
-    "disagree": 2, "strongly disagree": 1
+    "very satisfied": 5,
+    "satisfied": 4,
+    "neutral": 3,
+    "dissatisfied": 2,
+    "very dissatisfied": 1,
+    "strongly agree": 5,
+    "agree": 4,
+    "moderately agree": 3,
+    "disagree": 2,
+    "strongly disagree": 1
 }
 
-STOPWORDS = set("""the and is are was were to of in for with on at this that it be as a an i we they you my our
-very some because but have has so also po kay ang sa nga ug og mga ako ko kami namo nila niya ra lang unta man naa na pa kaayo gyud""".split())
+STOPWORDS = set("""
+the and is are was were to of in for with on at this that it be as a an
+i we they you my our very some because but have has so also po kay ang sa
+nga ug og mga ako ko kami namo nila niya ra lang unta man naa na pa
+kaayo gyud
+""".split())
 
-POSITIVE = set("""good great nice excellent helpful clean fast comfortable satisfied happy love best friendly accessible
-organized efficient safe convenient approachable thank thanks maayo nindot limpyo paspas tarong okay ganahan salamat
-hapsay buotan stable kusog enough""".split())
+POSITIVE = set("""
+good great nice excellent helpful clean fast comfortable satisfied happy
+love best friendly accessible organized efficient safe convenient
+approachable thank thanks maayo nindot limpyo paspas tarong okay ganahan
+salamat hapsay buotan stable kusog enough
+""".split())
 
-NEGATIVE = set("""bad poor slow dirty hot broken lack lacking insufficient noisy crowded late delay delayed rude unsafe
-difficult hard problem issue worst uncomfortable limited damaged smelly improve need needs hinay hugaw init guba
-kulang saba dugay lisod baho pangit samok bagal sira mainit unstable weak layo kapoy wala walay""".split())
+NEGATIVE = set("""
+bad poor slow dirty hot broken lack lacking insufficient noisy crowded
+late delay delayed rude unsafe difficult hard problem issue worst
+uncomfortable limited damaged smelly improve need needs hinay hugaw init
+guba kulang saba dugay lisod baho pangit samok bagal sira mainit unstable
+weak layo kapoy wala walay
+""".split())
 
-NEGATORS = {"not", "no", "dili", "wala", "walay", "never", "di", "hindi", "isnt", "aren't"}
+NEGATORS = {
+    "not", "no", "dili", "wala", "walay", "never",
+    "di", "hindi", "isnt", "aren't"
+}
+
 NO_ANSWER = {
-    "", "none", "wala", "wala man", "wala ra", "no comment",
-    "no comments", "n a", "nothing", "no"
+    "", "none", "wala", "wala man", "wala ra",
+    "no comment", "no comments", "n a", "nothing", "no"
 }
 
 TOPICS = {
@@ -92,46 +135,69 @@ TOPICS = {
     "Library Facilities": r"library|books?|seating|shelf",
     "Internet / Wi-Fi": r"internet|internent|wi[\s-]?fi|wifi|signal|connection|network",
     "Study Areas": r"study area|kiosk|benches|tambayan|study shed|tambay",
-    "Comfort Rooms": r"comfort rooms?|\bcr\b|toilet|restroom|banyo|kasilyas|tubig|water",
+    "Comfort Rooms": r"comfort rooms?|\bcr\b|toilet|restroom|banyo|kasilyas|tubig|water"
 }
 
 OPEN_ENDED_HINTS = [
-    "positive", "negative experiences", "overall experience",
-    "needs the most improvement", "recommend"
+    "positive",
+    "negative experiences",
+    "overall experience",
+    "needs the most improvement",
+    "recommend"
 ]
 
 
 def clean_text(value):
     if pd.isna(value):
         return ""
+
     text = str(value).lower()
     text = re.sub(r"https?://\S+|www\.\S+", " ", text)
     text = re.sub(r"wi[\s-]?fi", "wifi", text)
     text = text.replace("internent", "internet")
+
     words = re.sub(r"[^a-zñ\s]", " ", text).split()
+
     return " ".join(
-        w for w in words if len(w) > 1 and w not in STOPWORDS
+        w for w in words
+        if len(w) > 1 and w not in STOPWORDS
     )
 
 
 def rule_label(value):
     words = re.findall(r"[a-zñ]+", str(value).lower())
+
     if " ".join(words) in NO_ANSWER:
         return "neutral"
+
     score = 0
+
     for i, word in enumerate(words):
-        negated = any(w in NEGATORS for w in words[max(0, i - 3):i])
+        negated = any(
+            w in NEGATORS
+            for w in words[max(0, i - 3):i]
+        )
+
         if word in POSITIVE:
             score += -1 if negated else 1
+
         elif word in NEGATIVE:
             score += 1 if negated else -1
-    return "positive" if score > 0 else "negative" if score < 0 else "neutral"
+
+    if score > 0:
+        return "positive"
+    elif score < 0:
+        return "negative"
+
+    return "neutral"
 
 
 def to_score(series):
     text = series.astype(str).str.strip().str.lower()
     numeric = pd.to_numeric(series, errors="coerce")
+
     mapped = text.map(LIKERT).fillna(numeric)
+
     return mapped.where(mapped.isin([1, 2, 3, 4, 5]))
 
 
@@ -144,25 +210,37 @@ def interpretation(mean):
         return "Neutral"
     if mean >= 1.51:
         return "Dissatisfied"
+
     return "Very Dissatisfied"
 
 
 def find_column(columns, terms):
     return next(
-        (c for c in columns if any(term in str(c).lower() for term in terms)),
+        (
+            c for c in columns
+            if any(term in str(c).lower() for term in terms)
+        ),
         None
     )
 
 
 def evaluate_sentiment_models(responses, human_labels=None):
-    """Evaluate three supervised classifiers using the same stratified split."""
+
     if human_labels is not None:
         train = human_labels.copy()
         train["cleaned"] = train["response"].apply(clean_text)
-        train["sentiment"] = train["sentiment"].astype(str).str.strip().str.lower()
-        train = train[train["sentiment"].isin(SENTIMENTS) & (train["cleaned"] != "")]
+        train["sentiment"] = (
+            train["sentiment"].astype(str).str.strip().str.lower()
+        )
+
+        train = train[
+            train["sentiment"].isin(SENTIMENTS)
+            & (train["cleaned"] != "")
+        ]
+
         train = train.drop_duplicates("cleaned")
         label_source = "Human-labeled"
+
     else:
         train = responses[["response", "cleaned"]].copy()
         train["sentiment"] = train["response"].apply(rule_label)
@@ -174,29 +252,53 @@ def evaluate_sentiment_models(responses, human_labels=None):
         and train["sentiment"].nunique() == 3
         and train["sentiment"].value_counts().min() >= 3
     )
+
     if not valid:
         return {}, train, False, label_source
 
     Xtr, Xte, ytr, yte = train_test_split(
-        train["cleaned"], train["sentiment"],
-        test_size=0.2, random_state=42, stratify=train["sentiment"]
+        train["cleaned"],
+        train["sentiment"],
+        test_size=0.2,
+        random_state=42,
+        stratify=train["sentiment"]
     )
 
     algorithms = {
         "Naïve Bayes": MultinomialNB(),
-        "Support Vector Machine (SVM)": LinearSVC(class_weight="balanced", random_state=42),
-        "Logistic Regression": LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)
-    }
-    results = {}
-    for name, classifier in algorithms.items():
-        pipeline = make_pipeline(
-            TfidfVectorizer(ngram_range=(1, 2), min_df=1), classifier
+        "Support Vector Machine (SVM)": LinearSVC(
+            class_weight="balanced",
+            random_state=42
+        ),
+        "Logistic Regression": LogisticRegression(
+            max_iter=1000,
+            class_weight="balanced",
+            random_state=42
         )
+    }
+
+    results = {}
+
+    for name, classifier in algorithms.items():
+
+        pipeline = make_pipeline(
+            TfidfVectorizer(
+                ngram_range=(1, 2),
+                min_df=1
+            ),
+            classifier
+        )
+
         pipeline.fit(Xtr, ytr)
         predicted = pipeline.predict(Xte)
+
         precision, recall, f1, _ = precision_recall_fscore_support(
-            yte, predicted, average="weighted", zero_division=0
+            yte,
+            predicted,
+            average="weighted",
+            zero_division=0
         )
+
         results[name] = {
             "model": pipeline,
             "metrics": {
@@ -205,39 +307,75 @@ def evaluate_sentiment_models(responses, human_labels=None):
                 "Recall": recall,
                 "F1-Score": f1
             },
-            "confusion_matrix": confusion_matrix(yte, predicted, labels=SENTIMENTS)
+            "confusion_matrix": confusion_matrix(
+                yte,
+                predicted,
+                labels=SENTIMENTS
+            )
         }
+
     return results, train, True, label_source
 
 
-# ---------- Dataset upload (session-based; no permanent local saving) ----------
+# =====================================================
+# DATASET UPLOAD
+# =====================================================
+
 uploaded = st.file_uploader(
     "Upload the student satisfaction dataset (Excel or CSV)",
     type=["xlsx", "csv"],
-    help="Choose an Excel or CSV file. A new dashboard session can upload its own dataset."
+    help="Choose an Excel or CSV file."
 )
+
 if uploaded is None:
-    st.info("Upload your survey file to open the dashboard. The uploaded file is not permanently saved by this app.")
+    st.info(
+        "Upload your survey file to open the dashboard. "
+        "The uploaded file is not permanently saved by this app."
+    )
     st.stop()
 
 file_bytes = uploaded.getvalue()
 extension = os.path.splitext(uploaded.name)[1].lower()
+
 if extension == ".xlsx":
-    sheets = pd.read_excel(io.BytesIO(file_bytes), sheet_name=None)
+
+    sheets = pd.read_excel(
+        io.BytesIO(file_bytes),
+        sheet_name=None
+    )
+
     raw = next(
-        (v for k, v in sheets.items() if k.strip().lower() != "labeled"),
+        (
+            v for k, v in sheets.items()
+            if k.strip().lower() != "labeled"
+        ),
         next(iter(sheets.values()))
     )
+
     labeled_sheet = next(
-        (v for k, v in sheets.items() if k.strip().lower() == "labeled"),
+        (
+            v for k, v in sheets.items()
+            if k.strip().lower() == "labeled"
+        ),
         None
     )
+
 else:
-    raw = pd.read_csv(io.BytesIO(file_bytes), encoding="utf-8-sig")
+    raw = pd.read_csv(
+        io.BytesIO(file_bytes),
+        encoding="utf-8-sig"
+    )
+
     labeled_sheet = None
 
 raw.columns = [str(c).strip() for c in raw.columns]
-df = raw.dropna(how="all").drop_duplicates().reset_index(drop=True)
+
+df = (
+    raw.dropna(how="all")
+    .drop_duplicates()
+    .reset_index(drop=True)
+)
+
 cols = list(df.columns)
 
 course_col = find_column(cols, ["course"])
@@ -247,96 +385,153 @@ text_guess = [
     c for c in cols
     if any(h in c.lower() for h in OPEN_ENDED_HINTS)
 ]
+
 if not text_guess:
     text_guess = [
         c for c in cols
         if pd.api.types.is_string_dtype(df[c])
         and not re.search(
-            r"timestamp|email|name|consent|course|year", c.lower()
+            r"timestamp|email|name|consent|course|year",
+            c.lower()
         )
         and df[c].dropna().astype(str).str.split().str.len().mean() > 2
     ]
 
 likert_guess = [
     c for c in cols
-    if to_score(df[c]).notna().mean() > .75 and c not in text_guess
+    if to_score(df[c]).notna().mean() > .75
+    and c not in text_guess
 ]
 
+
+# =====================================================
+# COLUMN SETTINGS
+# =====================================================
+
 with st.sidebar.expander("Column settings", expanded=False):
+
     text_cols = st.multiselect(
-        "Open-ended response columns (used for sentiment, keywords and patterns)",
+        "Open-ended response columns",
         cols,
         default=text_guess
     )
+
     likert_cols = st.multiselect(
-        "Likert rating columns (used for satisfaction and SAW)",
+        "Likert rating columns",
         cols,
         default=likert_guess
     )
+
     demographic_options = ["-- None --"] + cols
+
     default_course = (
         demographic_options.index(course_col)
         if course_col in demographic_options else 0
     )
+
     default_year = (
         demographic_options.index(year_col)
         if year_col in demographic_options else 0
     )
+
     course_pick = st.selectbox(
-        "Course column", demographic_options, index=default_course
-    )
-    year_pick = st.selectbox(
-        "Year level column", demographic_options, index=default_year
+        "Course column",
+        demographic_options,
+        index=default_course
     )
 
+    year_pick = st.selectbox(
+        "Year level column",
+        demographic_options,
+        index=default_year
+    )
+
+
 groups = {}
+
 if course_pick != "-- None --":
     groups["Course"] = course_pick
+
 if year_pick != "-- None --":
     groups["Year Level"] = year_pick
 
+
 st.sidebar.header("Filters")
+
 view = df.copy()
 
 for label, col in groups.items():
+
     selected = st.sidebar.multiselect(
         f"Filter by {label}",
         sorted(view[col].dropna().astype(str).unique())
     )
+
     if selected:
-        view = view[view[col].astype(str).isin(selected)]
+        view = view[
+            view[col].astype(str).isin(selected)
+        ]
 
 if view.empty:
     st.warning("No respondents match the selected filters.")
     st.stop()
 
-# Only open-ended columns are used as comments.
-responses = pd.DataFrame(columns=["question", "response", "cleaned"])
+
+# =====================================================
+# OPEN-ENDED RESPONSES
+# =====================================================
+
+responses = pd.DataFrame(
+    columns=["question", "response", "cleaned"]
+)
 
 if text_cols:
+
     responses = view[text_cols].melt(
         var_name="question",
         value_name="response"
     ).dropna()
 
-    responses["response"] = responses["response"].astype(str).str.strip()
-    responses = responses[responses["response"] != ""]
-    responses["cleaned"] = responses["response"].apply(clean_text)
+    responses["response"] = (
+        responses["response"].astype(str).str.strip()
+    )
+
+    responses = responses[
+        responses["response"] != ""
+    ]
+
+    responses["cleaned"] = (
+        responses["response"].apply(clean_text)
+    )
+
     responses = responses[
         responses["cleaned"] != ""
     ].reset_index(drop=True)
 
-# Optional manually checked labels: Excel sheet named 'labeled'.
+
+# =====================================================
+# HUMAN-LABELED DATA
+# =====================================================
+
 human_labels = None
 
 if labeled_sheet is not None:
+
     labeled_sheet.columns = [
-        str(c).strip().lower() for c in labeled_sheet.columns
+        str(c).strip().lower()
+        for c in labeled_sheet.columns
     ]
+
     if {"response", "sentiment"}.issubset(labeled_sheet.columns):
+
         human_labels = labeled_sheet[
             ["response", "sentiment"]
         ].dropna()
+
+
+# =====================================================
+# SENTIMENT MODEL TRAINING
+# =====================================================
 
 model_results = {}
 train_data = pd.DataFrame()
@@ -344,32 +539,48 @@ model_ok = False
 label_source = "Not available"
 
 if not responses.empty:
-    model_results, train_data, model_ok, label_source = evaluate_sentiment_models(
-        responses, human_labels
+
+    model_results, train_data, model_ok, label_source = (
+        evaluate_sentiment_models(
+            responses,
+            human_labels
+        )
     )
+
     if model_ok:
-        # Naïve Bayes is used as the dashboard's default sentiment labeler.
-        responses["sentiment"] = model_results["Naïve Bayes"]["model"].predict(
-            responses["cleaned"]
+
+        responses["sentiment"] = (
+            model_results["Naïve Bayes"]["model"].predict(
+                responses["cleaned"]
+            )
         )
 
-metrics = model_results.get("Naïve Bayes", {}).get("metrics")
+metrics = (
+    model_results.get("Naïve Bayes", {}).get("metrics")
+)
 
 
-# ---------- Satisfaction analysis ----------
+# =====================================================
+# SATISFACTION ANALYSIS
+# =====================================================
+
 ranking = None
 weighted_mean = None
 item_means = pd.DataFrame()
 
 if likert_cols:
+
     score_data = view[likert_cols].apply(to_score)
     all_scores = score_data.stack().dropna()
 
     if not all_scores.empty:
+
         weighted_mean = all_scores.mean()
 
         def category_for_question(question):
+
             q = str(question).lower()
+
             rules = [
                 ("Enrollment / Registrar", ["enrollment", "registrar"]),
                 ("Library Services", ["library services"]),
@@ -386,6 +597,7 @@ if likert_cols:
                 ("Study Areas", ["study areas"]),
                 ("Comfort Rooms", ["comfort rooms"])
             ]
+
             return next(
                 (
                     cat for cat, keys in rules
@@ -396,12 +608,17 @@ if likert_cols:
 
         item_map = pd.DataFrame({
             "Item": likert_cols,
-            "Category": [category_for_question(c) for c in likert_cols]
+            "Category": [
+                category_for_question(c)
+                for c in likert_cols
+            ]
         })
 
         with st.sidebar.expander(
-            "Check Likert item categories", expanded=False
+            "Check Likert item categories",
+            expanded=False
         ):
+
             item_map = st.data_editor(
                 item_map,
                 hide_index=True,
@@ -415,14 +632,23 @@ if likert_cols:
             )
 
         rows = []
-        for cat, part in item_map.groupby("Category", sort=False):
+
+        for cat, part in item_map.groupby(
+            "Category",
+            sort=False
+        ):
+
             item_names = part["Item"].tolist()
             vals = score_data[item_names].stack().dropna()
 
             if len(vals):
+
                 rows.append({
                     "Category": cat,
-                    "Type": "Service" if cat in SERVICES else "Facility",
+                    "Type": (
+                        "Service" if cat in SERVICES
+                        else "Facility"
+                    ),
                     "Weighted Mean": vals.mean(),
                     "% Satisfied": (vals >= 4).mean() * 100,
                     "% Not Dissatisfied": (vals > 2).mean() * 100,
@@ -430,17 +656,23 @@ if likert_cols:
                 })
 
         ranking = pd.DataFrame(rows)
+
         item_means = (
             score_data.mean()
             .rename_axis("Item")
             .reset_index(name="Weighted Mean")
         )
+
         item_means = item_means.sort_values(
-            "Weighted Mean", ascending=False
+            "Weighted Mean",
+            ascending=False
         )
 
 
-# ---------- Dashboard tabs ----------
+# =====================================================
+# DASHBOARD TABS
+# =====================================================
+
 t_overview, t_sentiment, t_keywords, t_patterns, t_satisfaction, t_recommend = st.tabs([
     "📊 Overview",
     "1️⃣ Sentiment & Model Evaluation",
@@ -451,8 +683,12 @@ t_overview, t_sentiment, t_keywords, t_patterns, t_satisfaction, t_recommend = s
 ])
 
 
-# ---------- Overview ----------
+# =====================================================
+# OVERVIEW
+# =====================================================
+
 with t_overview:
+
     st.subheader("Dashboard Overview")
 
     cards = [
@@ -460,15 +696,21 @@ with t_overview:
         ("Open-ended Comments", f"{len(responses):,}"),
         (
             "Overall Weighted Mean",
-            "—" if weighted_mean is None else f"{weighted_mean:.2f}/5"
+            "—" if weighted_mean is None
+            else f"{weighted_mean:.2f}/5"
         ),
         (
             "Naïve Bayes Accuracy",
-            "—" if metrics is None else f"{metrics['Accuracy']*100:.2f}%"
+            "—" if metrics is None
+            else f"{metrics['Accuracy']*100:.2f}%"
         )
     ]
 
-    for col, (label, value) in zip(st.columns(4), cards):
+    for col, (label, value) in zip(
+        st.columns(4),
+        cards
+    ):
+
         col.markdown(
             f'<div class="metric-card">{label}<h2>{value}</h2></div>',
             unsafe_allow_html=True
@@ -477,12 +719,21 @@ with t_overview:
     st.subheader("Demographic Profile of Respondents")
 
     if not groups:
+
         st.info(
-            "Select the Course and/or Year Level columns in Column settings."
+            "Select the Course and/or Year Level columns "
+            "in Column settings."
         )
+
     else:
+
         chart_cols = st.columns(len(groups))
-        for chart_col, (label, col) in zip(chart_cols, groups.items()):
+
+        for chart_col, (label, col) in zip(
+            chart_cols,
+            groups.items()
+        ):
+
             counts = (
                 view[col]
                 .fillna("Not specified")
@@ -491,6 +742,7 @@ with t_overview:
                 .rename_axis(label)
                 .reset_index(name="Respondents")
             )
+
             chart_col.plotly_chart(
                 px.pie(
                     counts,
@@ -501,11 +753,13 @@ with t_overview:
                 ),
                 use_container_width=True
             )
+
             chart_col.caption(f"{label} distribution")
 
     left, right = st.columns(2)
 
     if "sentiment" in responses.columns:
+
         sentiment_counts = (
             responses["sentiment"]
             .value_counts()
@@ -513,6 +767,7 @@ with t_overview:
             .rename_axis("Sentiment")
             .reset_index(name="Responses")
         )
+
         left.plotly_chart(
             px.pie(
                 sentiment_counts,
@@ -525,6 +780,7 @@ with t_overview:
         )
 
     if ranking is not None and not ranking.empty:
+
         right.plotly_chart(
             px.bar(
                 ranking,
@@ -538,24 +794,34 @@ with t_overview:
         )
 
     if not responses.empty:
+
         st.subheader("Most common open-ended response topics")
+
         topic_counts = []
         lower_comments = responses["response"].str.lower()
 
         for cat, pattern in TOPICS.items():
+
             count = int(
                 lower_comments.str.contains(
-                    pattern, regex=True, na=False
+                    pattern,
+                    regex=True,
+                    na=False
                 ).sum()
             )
+
             topic_counts.append({
                 "Service / Facility": cat,
                 "Mentioned Comments": count
             })
 
-        topic_df = pd.DataFrame(topic_counts).sort_values(
-            "Mentioned Comments", ascending=False
+        topic_df = pd.DataFrame(
+            topic_counts
+        ).sort_values(
+            "Mentioned Comments",
+            ascending=False
         )
+
         st.plotly_chart(
             px.bar(
                 topic_df,
@@ -568,45 +834,94 @@ with t_overview:
         )
 
 
-# ---------- Sentiment and model evaluation ----------
+# =====================================================
+# SENTIMENT AND MODEL EVALUATION
+# =====================================================
+
 with t_sentiment:
+
     st.subheader(
-        "Objective 1: Classify student feedback into positive, negative, and neutral sentiments using Naïve Bayes, SVM, and Logistic Regression, and compare their performance using Accuracy, Precision, Recall, and F1-Score"
+        "Objective 1: Classify student feedback into positive, negative, "
+        "and neutral sentiments using Naïve Bayes, SVM, and Logistic "
+        "Regression, and compare their performance using Accuracy, "
+        "Precision, Recall, and F1-Score"
     )
 
     if responses.empty:
-        st.warning("Choose the open-ended response columns in Column settings.")
+
+        st.warning(
+            "Choose the open-ended response columns in Column settings."
+        )
+
     elif not model_ok:
+
         st.error(
             "Not enough labeled comments to evaluate the three classifiers. "
-            "For a three-class evaluation, provide at least 30 labeled comments "
-            "with positive, neutral, and negative examples (at least 3 per class)."
+            "For a three-class evaluation, provide at least 30 labeled "
+            "comments with positive, neutral, and negative examples "
+            "(at least 3 per class)."
         )
+
     else:
+
         if human_labels is None:
+
             st.warning(
-                "Weak-label mode: scores are measured against labels generated by the word-list rules, "
-                "not verified human judgments. For a defensible research evaluation, manually label "
-                "a representative set of comments in an Excel sheet named 'labeled' with columns "
-                "response and sentiment (positive/neutral/negative)."
+                "Weak-label mode: scores are measured against labels "
+                "generated by word-list rules, not verified human judgments. "
+                "For a defensible research evaluation, manually label a "
+                "representative set of comments in an Excel sheet named "
+                "'labeled' with columns response and sentiment."
             )
+
         else:
-            st.success(f"Evaluation uses {len(train_data)} manually labeled comments. Label source: {label_source}.")
+
+            st.success(
+                f"Evaluation uses {len(train_data)} manually labeled "
+                f"comments. Label source: {label_source}."
+            )
 
         st.markdown("### Individual Model Evaluation")
+
         for algorithm_name, result in model_results.items():
-            with st.expander(algorithm_name, expanded=True):
+
+            with st.expander(
+                algorithm_name,
+                expanded=True
+            ):
+
                 metric_cols = st.columns(4)
-                for col, metric_name in zip(metric_cols, ["Accuracy", "Precision", "Recall", "F1-Score"]):
-                    col.metric(metric_name, f"{result['metrics'][metric_name] * 100:.2f}%")
+
+                for col, metric_name in zip(
+                    metric_cols,
+                    ["Accuracy", "Precision", "Recall", "F1-Score"]
+                ):
+
+                    col.metric(
+                        metric_name,
+                        f"{result['metrics'][metric_name]*100:.2f}%"
+                    )
+
                 cm_df = pd.DataFrame(
                     result["confusion_matrix"],
-                    index=[f"Actual {sentiment}" for sentiment in SENTIMENTS],
-                    columns=[f"Predicted {sentiment}" for sentiment in SENTIMENTS]
+                    index=[
+                        f"Actual {s}"
+                        for s in SENTIMENTS
+                    ],
+                    columns=[
+                        f"Predicted {s}"
+                        for s in SENTIMENTS
+                    ]
                 )
+
                 st.plotly_chart(
-                    px.imshow(cm_df, text_auto=True, aspect="auto", color_continuous_scale="Blues",
-                              title=f"Confusion Matrix — {algorithm_name}"),
+                    px.imshow(
+                        cm_df,
+                        text_auto=True,
+                        aspect="auto",
+                        color_continuous_scale="Blues",
+                        title=f"Confusion Matrix — {algorithm_name}"
+                    ),
                     use_container_width=True
                 )
 
@@ -614,9 +929,22 @@ with t_sentiment:
             {"Algorithm": name, **result["metrics"]}
             for name, result in model_results.items()
         ])
+
         st.markdown("### Model Performance Comparison")
-        st.dataframe(comparison.style.format({c: "{:.2%}" for c in ["Accuracy", "Precision", "Recall", "F1-Score"]}),
-                     use_container_width=True, hide_index=True)
+
+        st.dataframe(
+            comparison.style.format({
+                c: "{:.2%}"
+                for c in [
+                    "Accuracy",
+                    "Precision",
+                    "Recall",
+                    "F1-Score"
+                ]
+            }),
+            use_container_width=True,
+            hide_index=True
+        )
 
         st.subheader("Sentiment of ALL open-ended responses")
 
@@ -627,8 +955,10 @@ with t_sentiment:
             .rename_axis("Sentiment")
             .reset_index(name="Frequency")
         )
+
         counts["Percentage"] = (
-            counts["Frequency"] / max(len(responses), 1) * 100
+            counts["Frequency"]
+            / max(len(responses), 1) * 100
         ).round(2)
 
         st.plotly_chart(
@@ -657,30 +987,50 @@ with t_sentiment:
             hide_index=True
         )
 
-        test_comment = st.text_input("Test a new student comment")
+        test_comment = st.text_input(
+            "Test a new student comment"
+        )
+
         if test_comment.strip():
+
             cleaned_test = clean_text(test_comment)
+
             if cleaned_test.strip():
+
                 st.info(
                     "Predicted sentiment (Naïve Bayes): "
-                    + model_results["Naïve Bayes"]["model"].predict([cleaned_test])[0].upper()
+                    + model_results["Naïve Bayes"]["model"]
+                    .predict([cleaned_test])[0].upper()
                 )
+
             else:
-                st.warning("Please enter a comment with meaningful words.")
+
+                st.warning(
+                    "Please enter a comment with meaningful words."
+                )
 
 
-# ---------- Keywords using TF-IDF ----------
+# =====================================================
+# KEYWORDS USING TF-IDF AND WORDCLOUD
+# =====================================================
+
 with t_keywords:
-    st.subheader("Objective 2: Extract significant keywords and common issues using TF-IDF")
+
+    st.subheader(
+        "Objective 2: Extract significant keywords and common issues using TF-IDF"
+    )
+
     st.caption(
         "TF-IDF uses ONLY the selected open-ended comments. "
         "Likert-scale ratings are excluded."
     )
 
     if responses.empty:
+
         st.info("No open-ended responses selected.")
 
     else:
+
         sentiment_filter = st.selectbox(
             "Comments to analyze",
             ["All"] + SENTIMENTS,
@@ -689,49 +1039,108 @@ with t_keywords:
 
         subset = (
             responses
-            if sentiment_filter == "All" or "sentiment" not in responses
-            else responses[responses["sentiment"] == sentiment_filter]
+            if sentiment_filter == "All"
+            or "sentiment" not in responses
+            else responses[
+                responses["sentiment"] == sentiment_filter
+            ]
         )
-        subset = subset[subset["cleaned"].str.strip() != ""]
+
+        subset = subset[
+            subset["cleaned"].str.strip() != ""
+        ]
 
         if len(subset) < 2:
-            st.info("Not enough comments for TF-IDF in this selection.")
+
+            st.info(
+                "Not enough comments for TF-IDF in this selection."
+            )
 
         else:
+
             max_features = st.slider(
-                "Number of keywords", 5, 30, 15
+                "Number of keywords",
+                5,
+                30,
+                15
             )
+
             vectorizer = TfidfVectorizer(
                 ngram_range=(1, 2),
                 min_df=1,
                 max_features=1000
             )
-            matrix = vectorizer.fit_transform(subset["cleaned"])
+
+            matrix = vectorizer.fit_transform(
+                subset["cleaned"]
+            )
 
             keyword_df = pd.DataFrame({
                 "Keyword": vectorizer.get_feature_names_out(),
                 "Average TF-IDF": matrix.mean(axis=0).A1
-            }).nlargest(max_features, "Average TF-IDF")
+            }).nlargest(
+                max_features,
+                "Average TF-IDF"
+            )
 
+            # ---------- WORDCLOUD ----------
             st.markdown("### TF-IDF Word Cloud")
-            st.caption("Mas dako ang pulong kung mas taas ang average TF-IDF score niini.")
-            frequencies = dict(zip(keyword_df["Keyword"], keyword_df["Average TF-IDF"]))
-            if WORDCLOUD_AVAILABLE and frequencies:
-                cloud = WordCloud(
-                    width=1400, height=700, background_color="white",
-                    colormap="viridis", prefer_horizontal=0.9,
-                    collocations=False, relative_scaling=0.5
-                ).generate_from_frequencies(frequencies)
-                st.image(cloud.to_array(), use_container_width=True)
+
+            st.caption(
+                "Mas dako ang pulong kung mas taas ang average TF-IDF score niini."
+            )
+
+            frequencies = dict(
+                zip(
+                    keyword_df["Keyword"],
+                    keyword_df["Average TF-IDF"]
+                )
+            )
+
+            if not frequencies:
+
+                st.warning(
+                    "No keyword frequencies available to generate the Word Cloud."
+                )
+
             else:
-                st.warning("Install the 'wordcloud' package to display the word cloud: pip install wordcloud")
+
+                try:
+
+                    cloud = WordCloud(
+                        width=1400,
+                        height=700,
+                        background_color="white",
+                        colormap="viridis",
+                        prefer_horizontal=0.9,
+                        collocations=False,
+                        relative_scaling=0.5
+                    ).generate_from_frequencies(frequencies)
+
+                    st.image(
+                        cloud.to_array(),
+                        use_container_width=True
+                    )
+
+                except Exception as e:
+
+                    st.error(
+                        f"WordCloud generation error: {e}"
+                    )
+
             st.markdown("**Top TF-IDF keywords and scores**")
-            st.dataframe(keyword_df, use_container_width=True, hide_index=True)
+
+            st.dataframe(
+                keyword_df,
+                use_container_width=True,
+                hide_index=True
+            )
 
             selected_word = st.selectbox(
                 "View comments containing a keyword",
                 keyword_df["Keyword"].tolist()
             )
+
             matched = subset[
                 subset["cleaned"].str.contains(
                     rf"\b{re.escape(selected_word)}\b",
@@ -739,7 +1148,10 @@ with t_keywords:
                 )
             ]
 
-            st.write(f"{len(matched)} matching comments")
+            st.write(
+                f"{len(matched)} matching comments"
+            )
+
             st.dataframe(
                 matched[["question", "response"]],
                 use_container_width=True,
@@ -747,31 +1159,45 @@ with t_keywords:
             )
 
 
-# ---------- Patterns, trends, extracted patterns and clustering ----------
+# =====================================================
+# PATTERNS, TRENDS AND CLUSTERING
+# =====================================================
+
 with t_patterns:
+
     st.subheader(
         "Objective 3: Analyze patterns and trends in student feedback data"
     )
+
     st.caption(
-        "The dashboard checks every service and facility category against "
-        "the open-ended feedback and displays example comments."
+        "The dashboard checks every service and facility category "
+        "against the open-ended feedback and displays example comments."
     )
 
     if responses.empty or "sentiment" not in responses:
+
         st.info(
             "Sentiment classification must run first. Select open-ended "
             "columns and check that enough comments are available."
         )
 
     else:
+
         low = responses["response"].str.lower()
+
         pattern_rows = []
         category_comments = {}
 
         for category, pattern in TOPICS.items():
+
             part = responses[
-                low.str.contains(pattern, regex=True, na=False)
+                low.str.contains(
+                    pattern,
+                    regex=True,
+                    na=False
+                )
             ].copy()
+
             category_comments[category] = part
 
             counts = (
@@ -779,20 +1205,29 @@ with t_patterns:
                 .value_counts()
                 .reindex(SENTIMENTS, fill_value=0)
             )
+
             negative_examples = (
                 part[part["sentiment"] == "negative"]["response"]
                 .head(3).tolist()
             )
-            all_examples = part["response"].head(3).tolist()
+
+            all_examples = (
+                part["response"].head(3).tolist()
+            )
 
             pattern_rows.append({
                 "Service / Facility": category,
-                "Type": "Service" if category in SERVICES else "Facility",
+                "Type": (
+                    "Service" if category in SERVICES
+                    else "Facility"
+                ),
                 "Comments": len(part),
                 "Positive": int(counts["positive"]),
                 "Neutral": int(counts["neutral"]),
                 "Negative": int(counts["negative"]),
-                "Example negative feedback": " | ".join(negative_examples),
+                "Example negative feedback": " | ".join(
+                    negative_examples
+                ),
                 "Example comments": " | ".join(all_examples)
             })
 
@@ -815,17 +1250,26 @@ with t_patterns:
             hide_index=True
         )
 
-        st.subheader("Explore a specific service or facility")
-        selected_category = st.selectbox(
-            "Choose category", CATEGORIES
+        st.subheader(
+            "Explore a specific service or facility"
         )
-        chosen_comments = category_comments[selected_category]
+
+        selected_category = st.selectbox(
+            "Choose category",
+            CATEGORIES
+        )
+
+        chosen_comments = category_comments[
+            selected_category
+        ]
 
         st.write(
-            f"**{len(chosen_comments)} comments** matched {selected_category}."
+            f"**{len(chosen_comments)} comments** matched "
+            f"{selected_category}."
         )
 
         if not chosen_comments.empty:
+
             st.dataframe(
                 chosen_comments[
                     ["question", "response", "sentiment"]
@@ -833,7 +1277,9 @@ with t_patterns:
                 use_container_width=True,
                 hide_index=True
             )
+
         else:
+
             st.info(
                 "No open-ended comment was matched to this category. "
                 "This does not automatically mean students are satisfied; "
@@ -841,20 +1287,26 @@ with t_patterns:
             )
 
         st.subheader("Example of an identified pattern")
+
         st.write(
             "Example: A student says the Wi-Fi signal is weak or unstable. "
             "The comment is matched to Internet / Wi-Fi, classified by "
             "sentiment, and shown as a possible internet-service issue. "
-            "The same process is applied to every service and facility listed above."
+            "The same process is applied to every service and facility."
         )
 
-        # ---------- NEW: Extracted Patterns and Pattern Clustering ----------
+        # ---------- K-MEANS CLUSTERING ----------
+
         st.divider()
-        st.subheader("Extracted Patterns and Pattern Clustering")
+
+        st.subheader(
+            "Extracted Patterns and Pattern Clustering"
+        )
+
         st.write(
             "This section groups similar student feedback using TF-IDF "
-            "and K-Means clustering to identify recurring concerns about "
-            "university services and facilities."
+            "and K-Means clustering to identify recurring concerns "
+            "about university services and facilities."
         )
 
         cluster_data = responses[
@@ -862,13 +1314,18 @@ with t_patterns:
         ].copy().reset_index(drop=True)
 
         if len(cluster_data) < 3:
+
             st.warning(
                 "At least 3 valid open-ended comments are needed "
                 "for pattern clustering."
             )
 
         else:
-            max_clusters = min(8, len(cluster_data) - 1)
+
+            max_clusters = min(
+                8,
+                len(cluster_data) - 1
+            )
 
             number_of_clusters = st.slider(
                 "Number of clusters",
@@ -883,29 +1340,61 @@ with t_patterns:
                 min_df=1,
                 max_features=1000
             )
+
             cluster_matrix = cluster_vectorizer.fit_transform(
                 cluster_data["cleaned"]
             )
 
             if cluster_matrix.shape[1] < 2:
+
                 st.warning(
                     "Not enough different keywords to perform clustering."
                 )
 
             else:
+
                 kmeans = KMeans(
                     n_clusters=number_of_clusters,
                     random_state=42,
                     n_init=10
                 )
-                cluster_labels = kmeans.fit_predict(cluster_matrix)
-                cluster_data["Cluster"] = cluster_labels + 1
-                if len(set(cluster_labels)) > 1 and len(set(cluster_labels)) < len(cluster_labels):
-                    score = silhouette_score(cluster_matrix, cluster_labels, metric="cosine")
-                    st.metric("K-Means Silhouette Score", f"{score:.3f}")
-                    st.caption("Silhouette Score evaluates how well comments fit within their assigned clusters. It is not a confusion matrix or classification accuracy.")
+
+                cluster_labels = kmeans.fit_predict(
+                    cluster_matrix
+                )
+
+                cluster_data["Cluster"] = (
+                    cluster_labels + 1
+                )
+
+                if (
+                    len(set(cluster_labels)) > 1
+                    and len(set(cluster_labels)) < len(cluster_labels)
+                ):
+
+                    score = silhouette_score(
+                        cluster_matrix,
+                        cluster_labels,
+                        metric="cosine"
+                    )
+
+                    st.metric(
+                        "K-Means Silhouette Score",
+                        f"{score:.3f}"
+                    )
+
+                    st.caption(
+                        "Silhouette Score evaluates how well comments "
+                        "fit within their assigned clusters. It is not "
+                        "a confusion matrix or classification accuracy."
+                    )
+
                 else:
-                    st.info("Silhouette Score cannot be calculated for this clustering result.")
+
+                    st.info(
+                        "Silhouette Score cannot be calculated "
+                        "for this clustering result."
+                    )
 
                 feature_names = (
                     cluster_vectorizer.get_feature_names_out()
@@ -916,16 +1405,30 @@ with t_patterns:
                 for cluster_number in sorted(
                     cluster_data["Cluster"].unique()
                 ):
+
                     cluster_part = cluster_data[
                         cluster_data["Cluster"] == cluster_number
                     ]
-                    row_positions = cluster_part.index.to_list()
-                    cluster_vectors = cluster_matrix[row_positions]
 
-                    average_tfidf = cluster_vectors.mean(axis=0).A1
-                    top_indexes = average_tfidf.argsort()[::-1][:5]
+                    row_positions = (
+                        cluster_part.index.to_list()
+                    )
+
+                    cluster_vectors = cluster_matrix[
+                        row_positions
+                    ]
+
+                    average_tfidf = (
+                        cluster_vectors.mean(axis=0).A1
+                    )
+
+                    top_indexes = (
+                        average_tfidf.argsort()[::-1][:5]
+                    )
+
                     top_keywords = [
-                        feature_names[i] for i in top_indexes
+                        feature_names[i]
+                        for i in top_indexes
                     ]
 
                     sentiment_counts = (
@@ -937,22 +1440,36 @@ with t_patterns:
                     summary_rows.append({
                         "Cluster": f"Cluster {cluster_number}",
                         "Number of Comments": len(cluster_part),
-                        "Top Extracted Patterns": ", ".join(top_keywords),
-                        "Positive": int(sentiment_counts["positive"]),
-                        "Neutral": int(sentiment_counts["neutral"]),
-                        "Negative": int(sentiment_counts["negative"])
+                        "Top Extracted Patterns": ", ".join(
+                            top_keywords
+                        ),
+                        "Positive": int(
+                            sentiment_counts["positive"]
+                        ),
+                        "Neutral": int(
+                            sentiment_counts["neutral"]
+                        ),
+                        "Negative": int(
+                            sentiment_counts["negative"]
+                        )
                     })
 
-                cluster_summary = pd.DataFrame(summary_rows)
+                cluster_summary = pd.DataFrame(
+                    summary_rows
+                )
 
                 st.markdown("### Clustering Summary")
+
                 st.dataframe(
                     cluster_summary,
                     use_container_width=True,
                     hide_index=True
                 )
 
-                st.markdown("### Number of Comments per Cluster")
+                st.markdown(
+                    "### Number of Comments per Cluster"
+                )
+
                 cluster_chart = (
                     cluster_data["Cluster"]
                     .value_counts()
@@ -960,8 +1477,10 @@ with t_patterns:
                     .rename_axis("Cluster")
                     .reset_index(name="Comments")
                 )
+
                 cluster_chart["Cluster"] = (
-                    "Cluster " + cluster_chart["Cluster"].astype(str)
+                    "Cluster "
+                    + cluster_chart["Cluster"].astype(str)
                 )
 
                 st.plotly_chart(
@@ -976,6 +1495,7 @@ with t_patterns:
                 )
 
                 st.markdown("### Explore Cluster Patterns")
+
                 selected_cluster = st.selectbox(
                     "Select a cluster",
                     sorted(cluster_data["Cluster"].unique()),
@@ -986,15 +1506,27 @@ with t_patterns:
                 selected_data = cluster_data[
                     cluster_data["Cluster"] == selected_cluster
                 ]
+
                 st.write(
                     f"**{len(selected_data)} student comments** "
                     f"belong to Cluster {selected_cluster}."
                 )
 
-                selected_positions = selected_data.index.to_list()
-                selected_matrix = cluster_matrix[selected_positions]
-                selected_tfidf = selected_matrix.mean(axis=0).A1
-                selected_top = selected_tfidf.argsort()[::-1][:10]
+                selected_positions = (
+                    selected_data.index.to_list()
+                )
+
+                selected_matrix = cluster_matrix[
+                    selected_positions
+                ]
+
+                selected_tfidf = (
+                    selected_matrix.mean(axis=0).A1
+                )
+
+                selected_top = (
+                    selected_tfidf.argsort()[::-1][:10]
+                )
 
                 extracted_keywords = pd.DataFrame({
                     "Keyword": feature_names[selected_top],
@@ -1002,9 +1534,12 @@ with t_patterns:
                 })
 
                 st.markdown("**Extracted Keywords**")
+
                 st.plotly_chart(
                     px.bar(
-                        extracted_keywords.sort_values("Average TF-IDF"),
+                        extracted_keywords.sort_values(
+                            "Average TF-IDF"
+                        ),
                         x="Average TF-IDF",
                         y="Keyword",
                         orientation="h",
@@ -1014,6 +1549,7 @@ with t_patterns:
                 )
 
                 st.markdown("**Original Student Feedback**")
+
                 st.dataframe(
                     selected_data[
                         ["question", "response", "sentiment"]
@@ -1022,7 +1558,10 @@ with t_patterns:
                     hide_index=True
                 )
 
-                st.markdown("### Sentiment Distribution per Cluster")
+                st.markdown(
+                    "### Sentiment Distribution per Cluster"
+                )
+
                 selected_sentiments = (
                     selected_data["sentiment"]
                     .value_counts()
@@ -1045,12 +1584,15 @@ with t_patterns:
                 st.markdown(
                     "### Possible Related Services and Facilities"
                 )
+
                 selected_comments_lower = (
                     selected_data["response"].str.lower()
                 )
+
                 related_categories = []
 
                 for category, pattern in TOPICS.items():
+
                     matched_count = int(
                         selected_comments_lower.str.contains(
                             pattern,
@@ -1058,22 +1600,29 @@ with t_patterns:
                             na=False
                         ).sum()
                     )
+
                     if matched_count > 0:
+
                         related_categories.append({
                             "Service / Facility": category,
                             "Related Comments": matched_count
                         })
 
                 if related_categories:
+
                     st.dataframe(
-                        pd.DataFrame(related_categories).sort_values(
+                        pd.DataFrame(
+                            related_categories
+                        ).sort_values(
                             "Related Comments",
                             ascending=False
                         ),
                         use_container_width=True,
                         hide_index=True
                     )
+
                 else:
+
                     st.info(
                         "No specific service or facility keywords "
                         "were detected in this cluster."
@@ -1087,34 +1636,54 @@ with t_patterns:
                 )
 
 
-# ---------- Satisfaction and SAW Ranking ----------
+# =====================================================
+# SATISFACTION AND SAW RANKING
+# =====================================================
+
 with t_satisfaction:
+
     st.subheader(
-        "Objective 4: Evaluate satisfaction levels across university services and facilities using descriptive statistics"
+        "Objective 4: Evaluate satisfaction levels across university "
+        "services and facilities using descriptive statistics"
     )
-    st.caption("This objective uses Likert-scale responses, weighted means, rating distributions, and satisfaction interpretations. SAW is retained as an additional dashboard feature, not as the main descriptive-statistics method.")
+
+    st.caption(
+        "This objective uses Likert-scale responses, weighted means, "
+        "rating distributions, and satisfaction interpretations. "
+        "SAW is retained as an additional dashboard feature."
+    )
 
     if ranking is None or ranking.empty:
+
         st.warning(
-            "No valid Likert-scale ratings found. Check the Likert columns in Column settings."
+            "No valid Likert-scale ratings found. "
+            "Check the Likert columns in Column settings."
         )
 
     else:
+
         st.metric(
             "Overall Weighted Mean",
-            f"{weighted_mean:.2f}/5 — {interpretation(weighted_mean)}"
+            f"{weighted_mean:.2f}/5 — "
+            f"{interpretation(weighted_mean)}"
         )
 
         distribution = (
-            pd.Series(view[likert_cols].apply(to_score).stack().dropna())
+            view[likert_cols]
+            .apply(to_score)
+            .stack()
+            .dropna()
             .value_counts()
             .reindex([5, 4, 3, 2, 1], fill_value=0)
         )
 
         dist_df = pd.DataFrame({
             "Rating": [
-                "Very Satisfied (5)", "Satisfied (4)", "Neutral (3)",
-                "Dissatisfied (2)", "Very Dissatisfied (1)"
+                "Very Satisfied (5)",
+                "Satisfied (4)",
+                "Neutral (3)",
+                "Dissatisfied (2)",
+                "Very Dissatisfied (1)"
             ],
             "Frequency": distribution.values
         })
@@ -1131,53 +1700,84 @@ with t_satisfaction:
         )
 
         st.subheader("SAW Ranking")
+
         st.caption(
-            "Set weights for the three criteria. The dashboard normalizes "
-            "each criterion before calculating the SAW score."
+            "Set weights for the three criteria. The dashboard "
+            "normalizes each criterion before calculating the SAW score."
         )
 
         c1, c2, c3 = st.columns(3)
+
         w1 = c1.slider(
-            "Weight: Weighted Mean", 0.0, 1.0, .6, .05
+            "Weight: Weighted Mean",
+            0.0, 1.0, .6, .05
         )
+
         w2 = c2.slider(
-            "Weight: % Satisfied", 0.0, 1.0, .2, .05
+            "Weight: % Satisfied",
+            0.0, 1.0, .2, .05
         )
+
         w3 = c3.slider(
-            "Weight: % Not Dissatisfied", 0.0, 1.0, .2, .05
+            "Weight: % Not Dissatisfied",
+            0.0, 1.0, .2, .05
         )
 
         weights = [w1, w2, w3]
 
         if sum(weights) == 0:
-            st.error("At least one SAW weight must be greater than zero.")
+
+            st.error(
+                "At least one SAW weight must be greater than zero."
+            )
 
         else:
+
             ranked_parts = []
 
-            for kind, part in ranking.groupby("Type", sort=False):
+            for kind, part in ranking.groupby(
+                "Type",
+                sort=False
+            ):
+
                 criteria = [
-                    "Weighted Mean", "% Satisfied", "% Not Dissatisfied"
+                    "Weighted Mean",
+                    "% Satisfied",
+                    "% Not Dissatisfied"
                 ]
+
                 normalized = part[criteria].div(
                     part[criteria].max().replace(0, 1)
                 )
+
                 part = part.copy()
+
                 part["SAW Score"] = (
-                    normalized.mul(weights).sum(axis=1) / sum(weights)
+                    normalized.mul(weights).sum(axis=1)
+                    / sum(weights)
                 )
+
                 part = part.sort_values(
-                    "SAW Score", ascending=False
+                    "SAW Score",
+                    ascending=False
                 )
-                part.insert(0, "Rank", range(1, len(part) + 1))
+
+                part.insert(
+                    0,
+                    "Rank",
+                    range(1, len(part) + 1)
+                )
+
                 ranked_parts.append(part)
 
                 st.markdown(f"**{kind} ranking**")
+
                 st.dataframe(
                     part.round(4),
                     use_container_width=True,
                     hide_index=True
                 )
+
                 st.plotly_chart(
                     px.bar(
                         part.sort_values("SAW Score"),
@@ -1190,15 +1790,20 @@ with t_satisfaction:
                 )
 
             final_ranking = pd.concat(
-                ranked_parts, ignore_index=True
+                ranked_parts,
+                ignore_index=True
             )
 
-        st.subheader("Highest and lowest rated survey items")
+        st.subheader(
+            "Highest and lowest rated survey items"
+        )
+
         top_bottom = st.radio(
             "Show items",
             ["Top 10 highest", "Top 10 lowest"],
             horizontal=True
         )
+
         st.dataframe(
             item_means.head(10)
             if top_bottom == "Top 10 highest"
@@ -1208,12 +1813,20 @@ with t_satisfaction:
         )
 
 
-# ---------- Recommendations and Export ----------
+# =====================================================
+# RECOMMENDATIONS AND EXPORT
+# =====================================================
+
 with t_recommend:
+
     st.subheader("Priority areas for improvement")
 
     if ranking is not None and not ranking.empty:
-        lowest = ranking.nsmallest(5, "Weighted Mean")
+
+        lowest = ranking.nsmallest(
+            5,
+            "Weighted Mean"
+        )
 
         st.plotly_chart(
             px.bar(
@@ -1228,19 +1841,27 @@ with t_recommend:
         )
 
         for _, row in lowest.iterrows():
+
             st.write(
                 f"- **{row['Category']}** — weighted mean "
-                f"{row['Weighted Mean']:.2f} ({row['Interpretation']}). "
-                "Review the related student comments and prioritize improvements."
+                f"{row['Weighted Mean']:.2f} "
+                f"({row['Interpretation']}). "
+                "Review the related student comments and "
+                "prioritize improvements."
             )
 
     if "sentiment" in responses:
+
         st.subheader("Negative comments for review")
+
         negative = responses[
             responses["sentiment"] == "negative"
         ]
+
         st.dataframe(
-            negative[["question", "response", "sentiment"]],
+            negative[
+                ["question", "response", "sentiment"]
+            ],
             use_container_width=True,
             hide_index=True
         )
@@ -1253,24 +1874,32 @@ with t_recommend:
     }
 
     if ranking is not None:
+
         export_tables["Satisfaction Summary"] = ranking
 
     if not responses.empty:
+
         keyword_source = responses["cleaned"]
+
         if len(keyword_source) >= 2:
+
             v = TfidfVectorizer(
                 ngram_range=(1, 2),
                 min_df=1
             )
+
             m = v.fit_transform(keyword_source)
+
             export_tables["TFIDF Keywords"] = pd.DataFrame({
                 "Keyword": v.get_feature_names_out(),
                 "Average TF-IDF": m.mean(axis=0).A1
             }).sort_values(
-                "Average TF-IDF", ascending=False
+                "Average TF-IDF",
+                ascending=False
             )
 
     if "sentiment" in responses:
+
         export_tables["Sentiment Counts"] = (
             responses["sentiment"]
             .value_counts()
@@ -1279,34 +1908,58 @@ with t_recommend:
         )
 
     if model_results:
+
         export_tables["Model Evaluation"] = pd.DataFrame([
             {"Algorithm": name, **result["metrics"]}
             for name, result in model_results.items()
         ])
+
         for name, result in model_results.items():
-            safe_name = name.replace(" ", "_").replace("(", "").replace(")", "")
+
+            safe_name = (
+                name.replace(" ", "_")
+                .replace("(", "")
+                .replace(")", "")
+            )
+
             cm_export = pd.DataFrame(
                 result["confusion_matrix"],
-                index=[f"Actual {sentiment}" for sentiment in SENTIMENTS],
-                columns=[f"Predicted {sentiment}" for sentiment in SENTIMENTS]
-            ).reset_index(names="Actual / Predicted")
-            export_tables[(safe_name + "_Confusion")[:31]] = cm_export
+                index=[
+                    f"Actual {s}" for s in SENTIMENTS
+                ],
+                columns=[
+                    f"Predicted {s}" for s in SENTIMENTS
+                ]
+            ).reset_index(
+                names="Actual / Predicted"
+            )
 
-    # Include cluster assignment and summary in the Excel export.
+            export_tables[
+                (safe_name + "_Confusion")[:31]
+            ] = cm_export
+
+    # ---------- EXPORT CLUSTER DATA ----------
+
     if (
         "cluster_data" in locals()
         and not cluster_data.empty
         and "Cluster" in cluster_data.columns
     ):
+
         export_tables["Pattern Clusters"] = cluster_data[
             ["question", "response", "sentiment", "Cluster"]
         ]
 
         cluster_export_rows = []
-        for cluster_number in sorted(cluster_data["Cluster"].unique()):
+
+        for cluster_number in sorted(
+            cluster_data["Cluster"].unique()
+        ):
+
             cluster_part = cluster_data[
                 cluster_data["Cluster"] == cluster_number
             ]
+
             cluster_export_rows.append({
                 "Cluster": f"Cluster {cluster_number}",
                 "Number of Comments": len(cluster_part),
@@ -1321,8 +1974,13 @@ with t_recommend:
 
     output = io.BytesIO()
 
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+    with pd.ExcelWriter(
+        output,
+        engine="openpyxl"
+    ) as writer:
+
         for name, table in export_tables.items():
+
             table.to_excel(
                 writer,
                 sheet_name=name[:31],
@@ -1336,8 +1994,16 @@ with t_recommend:
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
 
+
+# =====================================================
+# FOOTER
+# =====================================================
+
 st.caption(
-    "Note: Naïve Bayes, SVM, and Logistic Regression are evaluated separately for sentiment classification. "
-    "Naïve Bayes supplies the dashboard's default sentiment labels. TF-IDF extracts keywords from open-ended feedback; "
-    "K-Means groups similar comments and is evaluated with Silhouette Score. Satisfaction ratings are analyzed separately using descriptive statistics."
+    "Note: Naïve Bayes, SVM, and Logistic Regression are evaluated "
+    "separately for sentiment classification. Naïve Bayes supplies "
+    "the dashboard's default sentiment labels. TF-IDF extracts "
+    "keywords from open-ended feedback; K-Means groups similar "
+    "comments and is evaluated with Silhouette Score. Satisfaction "
+    "ratings are analyzed separately using descriptive statistics."
 )
