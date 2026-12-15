@@ -1170,8 +1170,8 @@ with t_patterns:
     )
 
     st.caption(
-        "The dashboard checks every service and facility category "
-        "against the open-ended feedback and displays example comments."
+        "Identified patterns are extracted from the actual open-ended "
+        "student responses for all services and facilities."
     )
 
     if responses.empty or "sentiment" not in responses:
@@ -1188,11 +1188,11 @@ with t_patterns:
         pattern_rows = []
         category_comments = {}
 
-        for category, pattern in TOPICS.items():
+        for category, topic_regex in TOPICS.items():
 
             part = responses[
                 low.str.contains(
-                    pattern,
+                    topic_regex,
                     regex=True,
                     na=False
                 )
@@ -1206,14 +1206,32 @@ with t_patterns:
                 .reindex(SENTIMENTS, fill_value=0)
             )
 
-            negative_examples = (
-                part[part["sentiment"] == "negative"]["response"]
-                .head(3).tolist()
-            )
-
-            all_examples = (
-                part["response"].head(3).tolist()
-            )
+            # Extract a category-specific pattern from its actual comments.
+            if len(part) >= 2 and part["cleaned"].str.strip().ne("").sum() >= 2:
+                try:
+                    category_vectorizer = TfidfVectorizer(
+                        ngram_range=(1, 2),
+                        min_df=1,
+                        max_features=500
+                    )
+                    category_matrix = category_vectorizer.fit_transform(
+                        part["cleaned"]
+                    )
+                    category_terms = category_vectorizer.get_feature_names_out()
+                    mean_scores = category_matrix.mean(axis=0).A1
+                    top_indices = mean_scores.argsort()[::-1][:5]
+                    top_terms = [category_terms[i] for i in top_indices if mean_scores[i] > 0]
+                    dominant_sentiment = counts.idxmax() if counts.sum() else "unclassified"
+                    identified_pattern = (
+                        f"Recurring terms: {', '.join(top_terms)}; "
+                        f"dominant sentiment: {dominant_sentiment}."
+                    ) if top_terms else "No recurring text pattern could be extracted."
+                except ValueError:
+                    identified_pattern = "Not enough distinct words to extract a pattern."
+            elif len(part) == 1:
+                identified_pattern = "Only one matching response; more feedback is needed to identify a recurring pattern."
+            else:
+                identified_pattern = "No matching open-ended response was found."
 
             pattern_rows.append({
                 "Service / Facility": category,
@@ -1225,13 +1243,12 @@ with t_patterns:
                 "Positive": int(counts["positive"]),
                 "Neutral": int(counts["neutral"]),
                 "Negative": int(counts["negative"]),
-                "Example negative feedback": " | ".join(
-                    negative_examples
-                ),
-                "Example comments": " | ".join(all_examples)
+                "Identified Pattern": identified_pattern
             })
 
         pattern_df = pd.DataFrame(pattern_rows)
+
+        st.markdown("### Identified Patterns Across All Services and Facilities")
 
         st.plotly_chart(
             px.bar(
@@ -1251,25 +1268,53 @@ with t_patterns:
         )
 
         st.subheader(
-            "Explore a specific service or facility"
+            "Explore Identified Pattern by Service or Facility"
         )
 
         selected_category = st.selectbox(
             "Choose category",
-            CATEGORIES
+            CATEGORIES,
+            key="objective3_category"
         )
 
-        chosen_comments = category_comments[
-            selected_category
-        ]
+        chosen_comments = category_comments[selected_category]
 
         st.write(
-            f"**{len(chosen_comments)} comments** matched "
-            f"{selected_category}."
+            f"**{len(chosen_comments)} responses** matched "
+            f"**{selected_category}**."
         )
+
+        selected_pattern = pattern_df.loc[
+            pattern_df["Service / Facility"] == selected_category,
+            "Identified Pattern"
+        ].iloc[0]
+
+        st.markdown("**Identified Pattern**")
+        st.info(selected_pattern)
 
         if not chosen_comments.empty:
 
+            selected_counts = (
+                chosen_comments["sentiment"]
+                .value_counts()
+                .reindex(SENTIMENTS, fill_value=0)
+                .rename_axis("Sentiment")
+                .reset_index(name="Frequency")
+            )
+
+            st.plotly_chart(
+                px.bar(
+                    selected_counts,
+                    x="Sentiment",
+                    y="Frequency",
+                    color="Sentiment",
+                    text="Frequency",
+                    title=f"Sentiment Distribution — {selected_category}"
+                ),
+                use_container_width=True
+            )
+
+            st.markdown("**Student Responses Related to This Category**")
             st.dataframe(
                 chosen_comments[
                     ["question", "response", "sentiment"]
@@ -1281,19 +1326,10 @@ with t_patterns:
         else:
 
             st.info(
-                "No open-ended comment was matched to this category. "
+                "No open-ended response was matched to this category. "
                 "This does not automatically mean students are satisfied; "
-                "it may mean the category was not mentioned directly."
+                "the category may not have been mentioned directly."
             )
-
-        st.subheader("Example of an identified pattern")
-
-        st.write(
-            "Example: A student says the Wi-Fi signal is weak or unstable. "
-            "The comment is matched to Internet / Wi-Fi, classified by "
-            "sentiment, and shown as a possible internet-service issue. "
-            "The same process is applied to every service and facility."
-        )
 
         # ---------- K-MEANS CLUSTERING ----------
 
@@ -1341,298 +1377,210 @@ with t_patterns:
                 max_features=1000
             )
 
-            cluster_matrix = cluster_vectorizer.fit_transform(
-                cluster_data["cleaned"]
-            )
-
-            if cluster_matrix.shape[1] < 2:
-
-                st.warning(
-                    "Not enough different keywords to perform clustering."
+            try:
+                cluster_matrix = cluster_vectorizer.fit_transform(
+                    cluster_data["cleaned"]
                 )
 
-            else:
-
-                kmeans = KMeans(
-                    n_clusters=number_of_clusters,
-                    random_state=42,
-                    n_init=10
-                )
-
-                cluster_labels = kmeans.fit_predict(
-                    cluster_matrix
-                )
-
-                cluster_data["Cluster"] = (
-                    cluster_labels + 1
-                )
-
-                if (
-                    len(set(cluster_labels)) > 1
-                    and len(set(cluster_labels)) < len(cluster_labels)
-                ):
-
-                    score = silhouette_score(
-                        cluster_matrix,
-                        cluster_labels,
-                        metric="cosine"
+                if cluster_matrix.shape[1] < 2:
+                    st.warning(
+                        "Not enough different keywords to perform clustering."
                     )
-
-                    st.metric(
-                        "K-Means Silhouette Score",
-                        f"{score:.3f}"
-                    )
-
-                    st.caption(
-                        "Silhouette Score evaluates how well comments "
-                        "fit within their assigned clusters. It is not "
-                        "a confusion matrix or classification accuracy."
-                    )
-
                 else:
-
-                    st.info(
-                        "Silhouette Score cannot be calculated "
-                        "for this clustering result."
+                    kmeans = KMeans(
+                        n_clusters=number_of_clusters,
+                        random_state=42,
+                        n_init=10
                     )
 
-                feature_names = (
-                    cluster_vectorizer.get_feature_names_out()
-                )
+                    cluster_labels = kmeans.fit_predict(cluster_matrix)
+                    cluster_data["Cluster"] = cluster_labels + 1
 
-                summary_rows = []
-
-                for cluster_number in sorted(
-                    cluster_data["Cluster"].unique()
-                ):
-
-                    cluster_part = cluster_data[
-                        cluster_data["Cluster"] == cluster_number
-                    ]
-
-                    row_positions = (
-                        cluster_part.index.to_list()
-                    )
-
-                    cluster_vectors = cluster_matrix[
-                        row_positions
-                    ]
-
-                    average_tfidf = (
-                        cluster_vectors.mean(axis=0).A1
-                    )
-
-                    top_indexes = (
-                        average_tfidf.argsort()[::-1][:5]
-                    )
-
-                    top_keywords = [
-                        feature_names[i]
-                        for i in top_indexes
-                    ]
-
-                    sentiment_counts = (
-                        cluster_part["sentiment"]
-                        .value_counts()
-                        .reindex(SENTIMENTS, fill_value=0)
-                    )
-
-                    summary_rows.append({
-                        "Cluster": f"Cluster {cluster_number}",
-                        "Number of Comments": len(cluster_part),
-                        "Top Extracted Patterns": ", ".join(
-                            top_keywords
-                        ),
-                        "Positive": int(
-                            sentiment_counts["positive"]
-                        ),
-                        "Neutral": int(
-                            sentiment_counts["neutral"]
-                        ),
-                        "Negative": int(
-                            sentiment_counts["negative"]
+                    if (
+                        len(set(cluster_labels)) > 1
+                        and len(set(cluster_labels)) < len(cluster_labels)
+                    ):
+                        score = silhouette_score(
+                            cluster_matrix,
+                            cluster_labels,
+                            metric="cosine"
                         )
-                    })
+                        st.metric(
+                            "K-Means Silhouette Score",
+                            f"{score:.3f}"
+                        )
+                        st.caption(
+                            "Silhouette Score evaluates how well comments "
+                            "fit within their assigned clusters. It is not "
+                            "a confusion matrix or classification accuracy."
+                        )
+                    else:
+                        st.info(
+                            "Silhouette Score cannot be calculated "
+                            "for this clustering result."
+                        )
 
-                cluster_summary = pd.DataFrame(
-                    summary_rows
-                )
+                    feature_names = cluster_vectorizer.get_feature_names_out()
+                    summary_rows = []
 
-                st.markdown("### Clustering Summary")
-
-                st.dataframe(
-                    cluster_summary,
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                st.markdown(
-                    "### Number of Comments per Cluster"
-                )
-
-                cluster_chart = (
-                    cluster_data["Cluster"]
-                    .value_counts()
-                    .sort_index()
-                    .rename_axis("Cluster")
-                    .reset_index(name="Comments")
-                )
-
-                cluster_chart["Cluster"] = (
-                    "Cluster "
-                    + cluster_chart["Cluster"].astype(str)
-                )
-
-                st.plotly_chart(
-                    px.bar(
-                        cluster_chart,
-                        x="Cluster",
-                        y="Comments",
-                        text="Comments",
-                        title="Student Feedback Grouped by Similar Patterns"
-                    ),
-                    use_container_width=True
-                )
-
-                st.markdown("### Explore Cluster Patterns")
-
-                selected_cluster = st.selectbox(
-                    "Select a cluster",
-                    sorted(cluster_data["Cluster"].unique()),
-                    format_func=lambda x: f"Cluster {x}",
-                    key="explore_cluster"
-                )
-
-                selected_data = cluster_data[
-                    cluster_data["Cluster"] == selected_cluster
-                ]
-
-                st.write(
-                    f"**{len(selected_data)} student comments** "
-                    f"belong to Cluster {selected_cluster}."
-                )
-
-                selected_positions = (
-                    selected_data.index.to_list()
-                )
-
-                selected_matrix = cluster_matrix[
-                    selected_positions
-                ]
-
-                selected_tfidf = (
-                    selected_matrix.mean(axis=0).A1
-                )
-
-                selected_top = (
-                    selected_tfidf.argsort()[::-1][:10]
-                )
-
-                extracted_keywords = pd.DataFrame({
-                    "Keyword": feature_names[selected_top],
-                    "Average TF-IDF": selected_tfidf[selected_top]
-                })
-
-                st.markdown("**Extracted Keywords**")
-
-                st.plotly_chart(
-                    px.bar(
-                        extracted_keywords.sort_values(
-                            "Average TF-IDF"
-                        ),
-                        x="Average TF-IDF",
-                        y="Keyword",
-                        orientation="h",
-                        title=f"Top Keywords in Cluster {selected_cluster}"
-                    ),
-                    use_container_width=True
-                )
-
-                st.markdown("**Original Student Feedback**")
-
-                st.dataframe(
-                    selected_data[
-                        ["question", "response", "sentiment"]
-                    ],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                st.markdown(
-                    "### Sentiment Distribution per Cluster"
-                )
-
-                selected_sentiments = (
-                    selected_data["sentiment"]
-                    .value_counts()
-                    .reindex(SENTIMENTS, fill_value=0)
-                    .rename_axis("Sentiment")
-                    .reset_index(name="Frequency")
-                )
-
-                st.plotly_chart(
-                    px.pie(
-                        selected_sentiments,
-                        names="Sentiment",
-                        values="Frequency",
-                        hole=.4,
-                        title=f"Sentiment in Cluster {selected_cluster}"
-                    ),
-                    use_container_width=True
-                )
-
-                st.markdown(
-                    "### Possible Related Services and Facilities"
-                )
-
-                selected_comments_lower = (
-                    selected_data["response"].str.lower()
-                )
-
-                related_categories = []
-
-                for category, pattern in TOPICS.items():
-
-                    matched_count = int(
-                        selected_comments_lower.str.contains(
-                            pattern,
-                            regex=True,
-                            na=False
-                        ).sum()
-                    )
-
-                    if matched_count > 0:
-
-                        related_categories.append({
-                            "Service / Facility": category,
-                            "Related Comments": matched_count
+                    for cluster_number in sorted(cluster_data["Cluster"].unique()):
+                        cluster_part = cluster_data[
+                            cluster_data["Cluster"] == cluster_number
+                        ]
+                        cluster_vectors = cluster_matrix[cluster_part.index.to_list()]
+                        average_tfidf = cluster_vectors.mean(axis=0).A1
+                        top_indexes = average_tfidf.argsort()[::-1][:5]
+                        top_keywords = [
+                            feature_names[i] for i in top_indexes
+                            if average_tfidf[i] > 0
+                        ]
+                        sentiment_counts = (
+                            cluster_part["sentiment"]
+                            .value_counts()
+                            .reindex(SENTIMENTS, fill_value=0)
+                        )
+                        summary_rows.append({
+                            "Cluster": f"Cluster {cluster_number}",
+                            "Number of Comments": len(cluster_part),
+                            "Identified Pattern": ", ".join(top_keywords) if top_keywords else "No clear keyword pattern",
+                            "Positive": int(sentiment_counts["positive"]),
+                            "Neutral": int(sentiment_counts["neutral"]),
+                            "Negative": int(sentiment_counts["negative"])
                         })
 
-                if related_categories:
-
+                    cluster_summary = pd.DataFrame(summary_rows)
+                    st.markdown("### Clustering Summary")
                     st.dataframe(
-                        pd.DataFrame(
-                            related_categories
-                        ).sort_values(
-                            "Related Comments",
-                            ascending=False
-                        ),
+                        cluster_summary,
                         use_container_width=True,
                         hide_index=True
                     )
 
-                else:
-
-                    st.info(
-                        "No specific service or facility keywords "
-                        "were detected in this cluster."
+                    st.markdown("### Number of Comments per Cluster")
+                    cluster_chart = (
+                        cluster_data["Cluster"]
+                        .value_counts()
+                        .sort_index()
+                        .rename_axis("Cluster")
+                        .reset_index(name="Comments")
+                    )
+                    cluster_chart["Cluster"] = (
+                        "Cluster " + cluster_chart["Cluster"].astype(str)
+                    )
+                    st.plotly_chart(
+                        px.bar(
+                            cluster_chart,
+                            x="Cluster",
+                            y="Comments",
+                            text="Comments",
+                            title="Student Feedback Grouped by Similar Patterns"
+                        ),
+                        use_container_width=True
                     )
 
-                st.caption(
-                    "Note: K-Means groups comments based on word similarity. "
-                    "Cluster numbers are not pre-defined topic names. "
-                    "Review the extracted keywords and original comments "
-                    "before interpreting each cluster."
+                    st.markdown("### Explore Cluster Patterns")
+                    selected_cluster = st.selectbox(
+                        "Select a cluster",
+                        sorted(cluster_data["Cluster"].unique()),
+                        format_func=lambda x: f"Cluster {x}",
+                        key="explore_cluster"
+                    )
+                    selected_data = cluster_data[
+                        cluster_data["Cluster"] == selected_cluster
+                    ]
+                    st.write(
+                        f"**{len(selected_data)} student responses** "
+                        f"belong to Cluster {selected_cluster}."
+                    )
+
+                    selected_matrix = cluster_matrix[selected_data.index.to_list()]
+                    selected_tfidf = selected_matrix.mean(axis=0).A1
+                    selected_top = selected_tfidf.argsort()[::-1][:10]
+                    extracted_keywords = pd.DataFrame({
+                        "Keyword": feature_names[selected_top],
+                        "Average TF-IDF": selected_tfidf[selected_top]
+                    })
+                    st.markdown("**Identified Pattern Keywords**")
+                    st.plotly_chart(
+                        px.bar(
+                            extracted_keywords.sort_values("Average TF-IDF"),
+                            x="Average TF-IDF",
+                            y="Keyword",
+                            orientation="h",
+                            title=f"Top Keywords in Cluster {selected_cluster}"
+                        ),
+                        use_container_width=True
+                    )
+
+                    st.markdown("**Original Student Feedback**")
+                    st.dataframe(
+                        selected_data[
+                            ["question", "response", "sentiment"]
+                        ],
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    st.markdown("### Sentiment Distribution per Cluster")
+                    selected_sentiments = (
+                        selected_data["sentiment"]
+                        .value_counts()
+                        .reindex(SENTIMENTS, fill_value=0)
+                        .rename_axis("Sentiment")
+                        .reset_index(name="Frequency")
+                    )
+                    st.plotly_chart(
+                        px.pie(
+                            selected_sentiments,
+                            names="Sentiment",
+                            values="Frequency",
+                            hole=.4,
+                            title=f"Sentiment in Cluster {selected_cluster}"
+                        ),
+                        use_container_width=True
+                    )
+
+                    st.markdown("### Related Services and Facilities")
+                    selected_comments_lower = selected_data["response"].str.lower()
+                    related_categories = []
+                    for category, topic_regex in TOPICS.items():
+                        matched_count = int(
+                            selected_comments_lower.str.contains(
+                                topic_regex,
+                                regex=True,
+                                na=False
+                            ).sum()
+                        )
+                        if matched_count > 0:
+                            related_categories.append({
+                                "Service / Facility": category,
+                                "Related Comments": matched_count
+                            })
+                    if related_categories:
+                        st.dataframe(
+                            pd.DataFrame(related_categories).sort_values(
+                                "Related Comments",
+                                ascending=False
+                            ),
+                            use_container_width=True,
+                            hide_index=True
+                        )
+                    else:
+                        st.info(
+                            "No specific service or facility keywords "
+                            "were detected in this cluster."
+                        )
+
+                    st.caption(
+                        "Note: K-Means groups comments based on word similarity. "
+                        "Cluster numbers are not pre-defined topic names. "
+                        "Review the extracted keywords and original comments "
+                        "before interpreting each cluster."
+                    )
+
+            except ValueError as error:
+                st.warning(
+                    f"Pattern clustering could not be completed: {error}"
                 )
 
 
@@ -1963,9 +1911,11 @@ with t_recommend:
             cluster_export_rows.append({
                 "Cluster": f"Cluster {cluster_number}",
                 "Number of Comments": len(cluster_part),
-                "Example Feedback": " | ".join(
-                    cluster_part["response"].head(5).tolist()
-                )
+                "Identified Pattern": ", ".join(
+                    TfidfVectorizer(
+                        ngram_range=(1, 2), min_df=1, max_features=5
+                    ).fit(cluster_part["cleaned"]).get_feature_names_out()
+                ) if cluster_part["cleaned"].str.strip().ne("").any() else "No clear keyword pattern"
             })
 
         export_tables["Cluster Summary"] = pd.DataFrame(
