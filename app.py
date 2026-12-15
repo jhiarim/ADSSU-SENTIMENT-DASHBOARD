@@ -1206,32 +1206,61 @@ with t_patterns:
                 .reindex(SENTIMENTS, fill_value=0)
             )
 
-            # Extract a category-specific pattern from its actual comments.
-            if len(part) >= 2 and part["cleaned"].str.strip().ne("").sum() >= 2:
-                try:
-                    category_vectorizer = TfidfVectorizer(
-                        ngram_range=(1, 2),
-                        min_df=1,
-                        max_features=500
-                    )
-                    category_matrix = category_vectorizer.fit_transform(
-                        part["cleaned"]
-                    )
-                    category_terms = category_vectorizer.get_feature_names_out()
-                    mean_scores = category_matrix.mean(axis=0).A1
-                    top_indices = mean_scores.argsort()[::-1][:5]
-                    top_terms = [category_terms[i] for i in top_indices if mean_scores[i] > 0]
-                    dominant_sentiment = counts.idxmax() if counts.sum() else "unclassified"
-                    identified_pattern = (
-                        f"Recurring terms: {', '.join(top_terms)}; "
-                        f"dominant sentiment: {dominant_sentiment}."
-                    ) if top_terms else "No recurring text pattern could be extracted."
-                except ValueError:
-                    identified_pattern = "Not enough distinct words to extract a pattern."
-            elif len(part) == 1:
-                identified_pattern = "Only one matching response; more feedback is needed to identify a recurring pattern."
+            # Turn repeated words in actual comments into a short, readable pattern sentence.
+            valid_comments = part[part["cleaned"].str.strip().ne("")].copy()
+            if len(valid_comments) >= 2:
+                combined_text = " ".join(valid_comments["cleaned"].tolist())
+                word_counts = pd.Series(combined_text.split()).value_counts()
+                frequent_words = set(word_counts[word_counts >= 2].index)
+                raw_text = " ".join(valid_comments["response"].astype(str)).lower()
+                dominant_sentiment = counts.idxmax() if counts.sum() else "neutral"
+
+                # These sentence patterns are used only when their key ideas
+                # are present in the students' actual responses.
+                if category == "Enrollment / Registrar":
+                    online = bool(re.search(r"online|website|portal|internet", raw_text))
+                    easy = bool(re.search(r"easy|easier|convenient|simple|dali|sayun|hapsay", raw_text))
+                    fast = bool(re.search(r"fast|quick|faster|paspas|dali", raw_text))
+                    no_walkin = bool(re.search(r"no need.*(walk.?in|go|visit)|without.*(walk.?in|going)|dili na.*(adto|ari)|di na.*(adto|ari)|walay.*(walk.?in)", raw_text))
+                    if online and (easy or fast or no_walkin):
+                        details = []
+                        if easy: details.append("easy and convenient")
+                        if fast: details.append("fast")
+                        if no_walkin: details.append("does not require an in-person visit")
+                        identified_pattern = "Students appreciate the online enrollment process because it is " + ", ".join(details) + "."
+                    elif online:
+                        identified_pattern = "Students commonly mention the online enrollment process in their feedback."
+                    elif easy or fast:
+                        identified_pattern = "Students commonly describe the enrollment process as " + ("easy" if easy else "fast") + "."
+                    else:
+                        identified_pattern = "Students' comments about enrollment focus on " + ", ".join(list(word_counts.head(3).index)) + "."
+                else:
+                    try:
+                        category_vectorizer = TfidfVectorizer(
+                            ngram_range=(1, 2), min_df=1, max_features=500
+                        )
+                        category_matrix = category_vectorizer.fit_transform(
+                            valid_comments["cleaned"]
+                        )
+                        category_terms = category_vectorizer.get_feature_names_out()
+                        mean_scores = category_matrix.mean(axis=0).A1
+                        top_indices = mean_scores.argsort()[::-1][:3]
+                        top_terms = [category_terms[i] for i in top_indices if mean_scores[i] > 0]
+                        if top_terms:
+                            sentiment_word = {
+                                "positive": "Students generally express satisfaction and often mention",
+                                "negative": "Students commonly raise concerns about",
+                                "neutral": "Students frequently mention",
+                            }.get(dominant_sentiment, "Students frequently mention")
+                            identified_pattern = f"{sentiment_word} {', '.join(top_terms)} in {category.lower()}."
+                        else:
+                            identified_pattern = f"Students have shared feedback about {category.lower()}, but no repeated topic stands out yet."
+                    except ValueError:
+                        identified_pattern = f"Students have shared feedback about {category.lower()}, but there is not enough repeated wording to identify a clear pattern."
+            elif len(valid_comments) == 1:
+                identified_pattern = "Only one response mentions this category, so a recurring pattern cannot yet be identified."
             else:
-                identified_pattern = "No matching open-ended response was found."
+                identified_pattern = "No matching open-ended response was found for this category."
 
             pattern_rows.append({
                 "Service / Facility": category,
