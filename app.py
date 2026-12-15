@@ -10,11 +10,20 @@ from sklearn.metrics import (
     accuracy_score,
     confusion_matrix,
     precision_recall_fscore_support,
+    silhouette_score,
 )
 from sklearn.model_selection import train_test_split
 from sklearn.naive_bayes import MultinomialNB
+from sklearn.svm import LinearSVC
+from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.cluster import KMeans
+
+try:
+    from wordcloud import WordCloud
+    WORDCLOUD_AVAILABLE = True
+except ImportError:
+    WORDCLOUD_AVAILABLE = False
 
 st.set_page_config(
     page_title="ADSSU Student Satisfaction Dashboard",
@@ -145,95 +154,76 @@ def find_column(columns, terms):
     )
 
 
-def sentiment_model(responses, human_labels=None):
-    """Train/test Naive Bayes; weak labels are clearly identified when used."""
+def evaluate_sentiment_models(responses, human_labels=None):
+    """Evaluate three supervised classifiers using the same stratified split."""
     if human_labels is not None:
         train = human_labels.copy()
         train["cleaned"] = train["response"].apply(clean_text)
         train["sentiment"] = train["sentiment"].astype(str).str.strip().str.lower()
-        train = train[
-            train["sentiment"].isin(SENTIMENTS) & (train["cleaned"] != "")
-        ]
+        train = train[train["sentiment"].isin(SENTIMENTS) & (train["cleaned"] != "")]
         train = train.drop_duplicates("cleaned")
-        valid = (
-            len(train) >= 15
-            and train["sentiment"].nunique() == 3
-            and train["sentiment"].value_counts().min() >= 2
-        )
+        label_source = "Human-labeled"
     else:
         train = responses[["response", "cleaned"]].copy()
         train["sentiment"] = train["response"].apply(rule_label)
         train = train.drop_duplicates("cleaned")
-        valid = (
-            len(train) >= 15
-            and train["sentiment"].nunique() >= 2
-            and train["sentiment"].value_counts().min() >= 2
-        )
+        label_source = "Automatically generated (weak labels)"
 
+    valid = (
+        len(train) >= 30
+        and train["sentiment"].nunique() == 3
+        and train["sentiment"].value_counts().min() >= 3
+    )
     if not valid:
-        return None, None, None, train, False
+        return {}, train, False, label_source
 
     Xtr, Xte, ytr, yte = train_test_split(
-        train["cleaned"],
-        train["sentiment"],
-        test_size=.2,
-        random_state=42,
-        stratify=train["sentiment"]
+        train["cleaned"], train["sentiment"],
+        test_size=0.2, random_state=42, stratify=train["sentiment"]
     )
 
-    model = make_pipeline(
-        TfidfVectorizer(ngram_range=(1, 2), min_df=1),
-        MultinomialNB()
-    )
-    model.fit(Xtr, ytr)
-    pred = model.predict(Xte)
-
-    p, r, f, _ = precision_recall_fscore_support(
-        yte, pred, average="weighted", zero_division=0
-    )
-    metrics = {
-        "Accuracy": accuracy_score(yte, pred),
-        "Precision": p,
-        "Recall": r,
-        "F1-Score": f
+    algorithms = {
+        "Naïve Bayes": MultinomialNB(),
+        "Support Vector Machine (SVM)": LinearSVC(class_weight="balanced", random_state=42),
+        "Logistic Regression": LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)
     }
-    cm = confusion_matrix(yte, pred, labels=SENTIMENTS)
+    results = {}
+    for name, classifier in algorithms.items():
+        pipeline = make_pipeline(
+            TfidfVectorizer(ngram_range=(1, 2), min_df=1), classifier
+        )
+        pipeline.fit(Xtr, ytr)
+        predicted = pipeline.predict(Xte)
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            yte, predicted, average="weighted", zero_division=0
+        )
+        results[name] = {
+            "model": pipeline,
+            "metrics": {
+                "Accuracy": accuracy_score(yte, predicted),
+                "Precision": precision,
+                "Recall": recall,
+                "F1-Score": f1
+            },
+            "confusion_matrix": confusion_matrix(yte, predicted, labels=SENTIMENTS)
+        }
+    return results, train, True, label_source
 
-    return model, metrics, cm, train, True
 
-
-# ---------- Dataset upload / persistence ----------
-SAVED_BASE = "adssu_saved_dataset"
-saved_path = next(
-    (
-        SAVED_BASE + ext
-        for ext in (".xlsx", ".csv")
-        if os.path.exists(SAVED_BASE + ext)
-    ),
-    None
+# ---------- Dataset upload (session-based; no permanent local saving) ----------
+uploaded = st.file_uploader(
+    "Upload the student satisfaction dataset (Excel or CSV)",
+    type=["xlsx", "csv"],
+    help="Choose an Excel or CSV file. A new dashboard session can upload its own dataset."
 )
+if uploaded is None:
+    st.info("Upload your survey file to open the dashboard. The uploaded file is not permanently saved by this app.")
+    st.stop()
 
-if saved_path is None:
-    uploaded = st.file_uploader(
-        "Upload the student satisfaction dataset (Excel or CSV)",
-        type=["xlsx", "csv"]
-    )
-    if uploaded is None:
-        st.info("Upload your survey file to open the dashboard.")
-        st.stop()
-
-    extension = os.path.splitext(uploaded.name)[1].lower()
-    saved_path = SAVED_BASE + extension
-    with open(saved_path, "wb") as f:
-        f.write(uploaded.getvalue())
-    st.rerun()
-
-if st.sidebar.button("Replace dataset"):
-    os.remove(saved_path)
-    st.rerun()
-
-if saved_path.endswith(".xlsx"):
-    sheets = pd.read_excel(saved_path, sheet_name=None)
+file_bytes = uploaded.getvalue()
+extension = os.path.splitext(uploaded.name)[1].lower()
+if extension == ".xlsx":
+    sheets = pd.read_excel(io.BytesIO(file_bytes), sheet_name=None)
     raw = next(
         (v for k, v in sheets.items() if k.strip().lower() != "labeled"),
         next(iter(sheets.values()))
@@ -243,7 +233,7 @@ if saved_path.endswith(".xlsx"):
         None
     )
 else:
-    raw = pd.read_csv(saved_path, encoding="utf-8")
+    raw = pd.read_csv(io.BytesIO(file_bytes), encoding="utf-8-sig")
     labeled_sheet = None
 
 raw.columns = [str(c).strip() for c in raw.columns]
@@ -348,16 +338,22 @@ if labeled_sheet is not None:
             ["response", "sentiment"]
         ].dropna()
 
-model = metrics = cm = None
+model_results = {}
 train_data = pd.DataFrame()
 model_ok = False
+label_source = "Not available"
 
 if not responses.empty:
-    model, metrics, cm, train_data, model_ok = sentiment_model(
+    model_results, train_data, model_ok, label_source = evaluate_sentiment_models(
         responses, human_labels
     )
     if model_ok:
-        responses["sentiment"] = model.predict(responses["cleaned"])
+        # Naïve Bayes is used as the dashboard's default sentiment labeler.
+        responses["sentiment"] = model_results["Naïve Bayes"]["model"].predict(
+            responses["cleaned"]
+        )
+
+metrics = model_results.get("Naïve Bayes", {}).get("metrics")
 
 
 # ---------- Satisfaction analysis ----------
@@ -575,59 +571,52 @@ with t_overview:
 # ---------- Sentiment and model evaluation ----------
 with t_sentiment:
     st.subheader(
-        "Objective 1: Classify every open-ended response into positive, neutral, or negative"
+        "Objective 1: Classify student feedback into positive, negative, and neutral sentiments using Naïve Bayes, SVM, and Logistic Regression, and compare their performance using Accuracy, Precision, Recall, and F1-Score"
     )
 
     if responses.empty:
         st.warning("Choose the open-ended response columns in Column settings.")
-
     elif not model_ok:
         st.error(
-            "There are not enough labeled comments to train Naïve Bayes. "
-            "Add more comments and ensure at least two sentiment classes are represented."
+            "Not enough labeled comments to evaluate the three classifiers. "
+            "For a three-class evaluation, provide at least 30 labeled comments "
+            "with positive, neutral, and negative examples (at least 3 per class)."
         )
-
     else:
         if human_labels is None:
             st.warning(
-                "Automatic/weak-label mode: Naïve Bayes is trained using "
-                "initial word-list labels. The displayed evaluation scores "
-                "measure agreement with those generated labels, NOT verified "
-                "human sentiment accuracy. For valid research evaluation, "
-                "manually label a representative set of comments and upload "
-                "an Excel workbook with a sheet named 'labeled' containing "
-                "columns: response and sentiment (positive/neutral/negative)."
+                "Weak-label mode: scores are measured against labels generated by the word-list rules, "
+                "not verified human judgments. For a defensible research evaluation, manually label "
+                "a representative set of comments in an Excel sheet named 'labeled' with columns "
+                "response and sentiment (positive/neutral/negative)."
             )
         else:
-            st.success(
-                f"Naïve Bayes trained and tested using {len(train_data)} manually labeled comments."
-            )
+            st.success(f"Evaluation uses {len(train_data)} manually labeled comments. Label source: {label_source}.")
 
-        st.markdown("**Model Evaluation**")
-        metric_cols = st.columns(4)
+        st.markdown("### Individual Model Evaluation")
+        for algorithm_name, result in model_results.items():
+            with st.expander(algorithm_name, expanded=True):
+                metric_cols = st.columns(4)
+                for col, metric_name in zip(metric_cols, ["Accuracy", "Precision", "Recall", "F1-Score"]):
+                    col.metric(metric_name, f"{result['metrics'][metric_name] * 100:.2f}%")
+                cm_df = pd.DataFrame(
+                    result["confusion_matrix"],
+                    index=[f"Actual {sentiment}" for sentiment in SENTIMENTS],
+                    columns=[f"Predicted {sentiment}" for sentiment in SENTIMENTS]
+                )
+                st.plotly_chart(
+                    px.imshow(cm_df, text_auto=True, aspect="auto", color_continuous_scale="Blues",
+                              title=f"Confusion Matrix — {algorithm_name}"),
+                    use_container_width=True
+                )
 
-        for c, name in zip(
-            metric_cols,
-            ["Accuracy", "Precision", "Recall", "F1-Score"]
-        ):
-            c.metric(name, f"{metrics[name]*100:.2f}%")
-
-        cm_df = pd.DataFrame(
-            cm,
-            index=[f"Actual {s}" for s in SENTIMENTS],
-            columns=[f"Predicted {s}" for s in SENTIMENTS]
-        )
-
-        st.plotly_chart(
-            px.imshow(
-                cm_df,
-                text_auto=True,
-                aspect="auto",
-                color_continuous_scale="Blues",
-                title="Confusion Matrix"
-            ),
-            use_container_width=True
-        )
+        comparison = pd.DataFrame([
+            {"Algorithm": name, **result["metrics"]}
+            for name, result in model_results.items()
+        ])
+        st.markdown("### Model Performance Comparison")
+        st.dataframe(comparison.style.format({c: "{:.2%}" for c in ["Accuracy", "Precision", "Recall", "F1-Score"]}),
+                     use_container_width=True, hide_index=True)
 
         st.subheader("Sentiment of ALL open-ended responses")
 
@@ -673,8 +662,8 @@ with t_sentiment:
             cleaned_test = clean_text(test_comment)
             if cleaned_test.strip():
                 st.info(
-                    "Predicted sentiment: "
-                    + model.predict([cleaned_test])[0].upper()
+                    "Predicted sentiment (Naïve Bayes): "
+                    + model_results["Naïve Bayes"]["model"].predict([cleaned_test])[0].upper()
                 )
             else:
                 st.warning("Please enter a comment with meaningful words.")
@@ -682,7 +671,7 @@ with t_sentiment:
 
 # ---------- Keywords using TF-IDF ----------
 with t_keywords:
-    st.subheader("Objective 2: Identify common keywords using TF-IDF")
+    st.subheader("Objective 2: Extract significant keywords and common issues using TF-IDF")
     st.caption(
         "TF-IDF uses ONLY the selected open-ended comments. "
         "Likert-scale ratings are excluded."
@@ -724,16 +713,20 @@ with t_keywords:
                 "Average TF-IDF": matrix.mean(axis=0).A1
             }).nlargest(max_features, "Average TF-IDF")
 
-            st.plotly_chart(
-                px.bar(
-                    keyword_df.sort_values("Average TF-IDF"),
-                    x="Average TF-IDF",
-                    y="Keyword",
-                    orientation="h",
-                    title=f"Top TF-IDF Keywords — {sentiment_filter}"
-                ),
-                use_container_width=True
-            )
+            st.markdown("### TF-IDF Word Cloud")
+            st.caption("Mas dako ang pulong kung mas taas ang average TF-IDF score niini.")
+            frequencies = dict(zip(keyword_df["Keyword"], keyword_df["Average TF-IDF"]))
+            if WORDCLOUD_AVAILABLE and frequencies:
+                cloud = WordCloud(
+                    width=1400, height=700, background_color="white",
+                    colormap="viridis", prefer_horizontal=0.9,
+                    collocations=False, relative_scaling=0.5
+                ).generate_from_frequencies(frequencies)
+                st.image(cloud.to_array(), use_container_width=True)
+            else:
+                st.warning("Install the 'wordcloud' package to display the word cloud: pip install wordcloud")
+            st.markdown("**Top TF-IDF keywords and scores**")
+            st.dataframe(keyword_df, use_container_width=True, hide_index=True)
 
             selected_word = st.selectbox(
                 "View comments containing a keyword",
@@ -757,7 +750,7 @@ with t_keywords:
 # ---------- Patterns, trends, extracted patterns and clustering ----------
 with t_patterns:
     st.subheader(
-        "Objective 3: Discover patterns and trends for ALL services and facilities"
+        "Objective 3: Analyze patterns and trends in student feedback data"
     )
     st.caption(
         "The dashboard checks every service and facility category against "
@@ -905,9 +898,14 @@ with t_patterns:
                     random_state=42,
                     n_init=10
                 )
-                cluster_data["Cluster"] = (
-                    kmeans.fit_predict(cluster_matrix) + 1
-                )
+                cluster_labels = kmeans.fit_predict(cluster_matrix)
+                cluster_data["Cluster"] = cluster_labels + 1
+                if len(set(cluster_labels)) > 1 and len(set(cluster_labels)) < len(cluster_labels):
+                    score = silhouette_score(cluster_matrix, cluster_labels, metric="cosine")
+                    st.metric("K-Means Silhouette Score", f"{score:.3f}")
+                    st.caption("Silhouette Score evaluates how well comments fit within their assigned clusters. It is not a confusion matrix or classification accuracy.")
+                else:
+                    st.info("Silhouette Score cannot be calculated for this clustering result.")
 
                 feature_names = (
                     cluster_vectorizer.get_feature_names_out()
@@ -1092,8 +1090,9 @@ with t_patterns:
 # ---------- Satisfaction and SAW Ranking ----------
 with t_satisfaction:
     st.subheader(
-        "Objective 4: Analyze satisfaction ratings and rank priorities using SAW"
+        "Objective 4: Evaluate satisfaction levels across university services and facilities using descriptive statistics"
     )
+    st.caption("This objective uses Likert-scale responses, weighted means, rating distributions, and satisfaction interpretations. SAW is retained as an additional dashboard feature, not as the main descriptive-statistics method.")
 
     if ranking is None or ranking.empty:
         st.warning(
@@ -1279,8 +1278,19 @@ with t_recommend:
             .reset_index(name="Frequency")
         )
 
-    if metrics is not None:
-        export_tables["Model Evaluation"] = pd.DataFrame([metrics])
+    if model_results:
+        export_tables["Model Evaluation"] = pd.DataFrame([
+            {"Algorithm": name, **result["metrics"]}
+            for name, result in model_results.items()
+        ])
+        for name, result in model_results.items():
+            safe_name = name.replace(" ", "_").replace("(", "").replace(")", "")
+            cm_export = pd.DataFrame(
+                result["confusion_matrix"],
+                index=[f"Actual {sentiment}" for sentiment in SENTIMENTS],
+                columns=[f"Predicted {sentiment}" for sentiment in SENTIMENTS]
+            ).reset_index(names="Actual / Predicted")
+            export_tables[(safe_name + "_Confusion")[:31]] = cm_export
 
     # Include cluster assignment and summary in the Excel export.
     if (
@@ -1327,7 +1337,7 @@ with t_recommend:
     )
 
 st.caption(
-    "Note: Sentiment is classified for open-ended comments only. "
-    "Satisfaction ratings are analyzed separately using descriptive statistics and SAW. "
-    "Pattern clustering groups similar open-ended comments using TF-IDF and K-Means."
+    "Note: Naïve Bayes, SVM, and Logistic Regression are evaluated separately for sentiment classification. "
+    "Naïve Bayes supplies the dashboard's default sentiment labels. TF-IDF extracts keywords from open-ended feedback; "
+    "K-Means groups similar comments and is evaluated with Silhouette Score. Satisfaction ratings are analyzed separately using descriptive statistics."
 )
