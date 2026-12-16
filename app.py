@@ -674,12 +674,12 @@ if likert_cols:
 # =====================================================
 
 t_overview, t_sentiment, t_keywords, t_patterns, t_satisfaction, t_recommend = st.tabs([
-    "📊 Overview",
-    "1️⃣ Sentiment & Model Evaluation",
-    "2️⃣ Keywords (TF-IDF)",
-    "3️⃣ Patterns & Trends",
-    "4️⃣ Satisfaction & SAW Ranking",
-    "💡 Recommendations / Export"
+    "Overview",
+    "Sentiment & Model Evaluation",
+    "Keywords (TF-IDF)",
+    "Patterns & Trends",
+    "Satisfaction & SAW Ranking",
+    "Recommendations / Export"
 ])
 
 
